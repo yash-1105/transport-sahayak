@@ -190,6 +190,39 @@ const PLAYBACK_SAMPLE_RATE = 24000; // Gemini Live's fixed output rate, confirme
 // Gemini-Live-specific compensation, not a general preference.
 const PLAYBACK_RATE = 0.88;
 const PLAYBACK_RATE_HINDI = 1.0;
+// Never schedule a chunk in the past: if decoding/JS jank has already pushed us
+// past the end of the queued audio, start slightly ahead of `currentTime` instead
+// of at a timestamp Web Audio would clamp, which is what turns an underrun into a
+// hard discontinuity (click) at the chunk boundary rather than a clean gap.
+const SCHEDULE_MARGIN_S = 0.02;
+
+// The playback AudioContext is asked to run natively at the source rate (24 kHz)
+// so browsers that honour the hint do no per-buffer resampling at all. Browsers
+// that ignore or clamp the hint (historically Safari, and some Firefox builds)
+// come back at 44.1/48 kHz — that is fine and must stay fine: every AudioBuffer
+// below is built at PLAYBACK_SAMPLE_RATE regardless, and Web Audio resamples on
+// playback. Nothing in this file may assume ctx.sampleRate === PLAYBACK_SAMPLE_RATE.
+function createPlaybackContext(): AudioContext {
+  let ctx: AudioContext;
+  try {
+    ctx = new AudioContext({ sampleRate: PLAYBACK_SAMPLE_RATE });
+  } catch {
+    // Some engines reject the sampleRate option outright; the untuned context
+    // is equally correct, just resampled per buffer.
+    ctx = new AudioContext();
+  }
+  if (ctx.sampleRate === PLAYBACK_SAMPLE_RATE) {
+    console.info(
+      `[dispatcher] playback AudioContext at ${ctx.sampleRate} Hz (native source rate, no resampling)`
+    );
+  } else {
+    console.info(
+      `[dispatcher] playback AudioContext requested ${PLAYBACK_SAMPLE_RATE} Hz but is running at ` +
+        `${ctx.sampleRate} Hz — buffers are still built at ${PLAYBACK_SAMPLE_RATE} Hz and resampled by Web Audio`
+    );
+  }
+  return ctx;
+}
 const END_SIGNAL = JSON.stringify({ type: "end" });
 const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
@@ -272,6 +305,14 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
   const playbackCtxRef = useRef<AudioContext | null>(null);
   const nextStartTimeRef = useRef(0);
   const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  // A WS frame boundary can land mid-sample (odd byte count). The stray trailing
+  // byte is carried into the next frame so every Int16Array below is built over a
+  // whole number of samples — otherwise `new Int16Array(oddLengthBuffer)` throws
+  // and the whole chunk is dropped, tearing a hole in the audio.
+  const pcmCarryRef = useRef<Uint8Array | null>(null);
+  // True once at least one chunk has been scheduled since the last flush, so the
+  // underrun diagnostic below doesn't fire on the first chunk of every turn.
+  const playbackActiveRef = useRef(false);
 
   // Post-Call Analytics accumulator (see CallMetricsState). Null until start().
   const metricsRef = useRef<CallMetricsState | null>(null);
@@ -390,19 +431,76 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
     if (playbackCtxRef.current) {
       nextStartTimeRef.current = playbackCtxRef.current.currentTime;
     }
+    pcmCarryRef.current = null;
+    playbackActiveRef.current = false;
   }, []);
 
   const playChunk = useCallback((data: ArrayBuffer) => {
     let ctx = playbackCtxRef.current;
     if (!ctx || ctx.state === "closed") {
-      ctx = new AudioContext();
+      ctx = createPlaybackContext();
       playbackCtxRef.current = ctx;
       nextStartTimeRef.current = ctx.currentTime;
+      pcmCarryRef.current = null;
+      playbackActiveRef.current = false;
     }
-    const int16 = new Int16Array(data);
+    // A context the browser suspended (Safari does this aggressively, e.g. on a
+    // backgrounded tab) stops advancing its clock while nextStartTimeRef keeps
+    // growing, so on resume everything queued is already "in the past" and fires
+    // at once — overlapping copies of the same voice, which is exactly what a
+    // loud warble/chirp over the speech sounds like. Resume it and re-baseline.
+    if (ctx.state === "suspended") {
+      const suspended = ctx;
+      console.warn("[dispatcher] playback AudioContext was suspended — resuming");
+      suspended
+        .resume()
+        .then(() => {
+          if (
+            playbackCtxRef.current === suspended &&
+            nextStartTimeRef.current < suspended.currentTime
+          ) {
+            nextStartTimeRef.current = suspended.currentTime;
+          }
+        })
+        .catch(() => {});
+    }
+
+    // --- PCM16 framing -----------------------------------------------------
+    // Frames are raw little-endian PCM16. Join any carried-over byte from the
+    // previous frame, then keep only a whole number of samples.
+    let bytes = new Uint8Array(data);
+    const carry = pcmCarryRef.current;
+    if (carry && carry.length > 0) {
+      const joined = new Uint8Array(carry.length + bytes.length);
+      joined.set(carry, 0);
+      joined.set(bytes, carry.length);
+      bytes = joined;
+    }
+    if (bytes.length % 2 !== 0) {
+      console.warn(
+        `[dispatcher] PCM frame is not sample-aligned (${data.byteLength} bytes received, ` +
+          `${bytes.length} bytes after carry-in) — carrying 1 byte into the next chunk`
+      );
+      pcmCarryRef.current = bytes.slice(bytes.length - 1);
+      bytes = bytes.subarray(0, bytes.length - 1);
+    } else {
+      pcmCarryRef.current = null;
+    }
+    if (bytes.length === 0) return;
+
+    // Copy into a freshly allocated Int16Array rather than viewing `data`
+    // directly: a carried byte shifts the sample grid by one byte, and an
+    // Int16Array view requires 2-byte offset alignment. The byte-level copy
+    // keeps the exact same (platform little-endian) interpretation the direct
+    // `new Int16Array(data)` had.
+    const int16 = new Int16Array(bytes.length / 2);
+    new Uint8Array(int16.buffer).set(bytes);
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
 
+    // Always the TRUE source rate, never ctx.sampleRate — sizing/filling a
+    // buffer at the device rate while the samples are 24 kHz is what pitches
+    // the audio wrong on any browser that ignores the 24 kHz context hint.
     const buffer = ctx.createBuffer(1, float32.length, PLAYBACK_SAMPLE_RATE);
     buffer.copyToChannel(float32, 0);
 
@@ -417,11 +515,26 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
     source.buffer = buffer;
     source.playbackRate.value = playbackRate;
     source.connect(ctx.destination);
-    const startAt = Math.max(ctx.currentTime, nextStartTimeRef.current);
+
+    // Never start in the past (Web Audio would clamp it to "now", stacking this
+    // chunk on top of whatever is still playing).
+    const earliest = ctx.currentTime + SCHEDULE_MARGIN_S;
+    let startAt = nextStartTimeRef.current;
+    if (startAt < earliest) {
+      const behindMs = (earliest - startAt) * 1000;
+      if (playbackActiveRef.current && behindMs > SCHEDULE_MARGIN_S * 1000 + 5) {
+        console.warn(
+          `[dispatcher] playback underrun — chunk was due ${behindMs.toFixed(1)}ms ago; ` +
+            "scheduling at the next safe time (audible gap between chunks)"
+        );
+      }
+      startAt = earliest;
+    }
     source.start(startAt);
     // Slower playbackRate stretches actual duration beyond buffer.duration —
     // must schedule off the real playback time or chunks start overlapping.
     nextStartTimeRef.current = startAt + buffer.duration / playbackRate;
+    playbackActiveRef.current = true;
     activeSourcesRef.current.push(source);
     source.onended = () => {
       activeSourcesRef.current = activeSourcesRef.current.filter((s) => s !== source);
