@@ -104,6 +104,17 @@ TTS_MAX_CHUNK_CHARS = int(os.environ.get("SARVAM_TTS_MAX_CHUNK_CHARS", "150"))
 STT_INTERRUPT_MIN_SPEECH_FRAMES = os.environ.get("SARVAM_STT_INTERRUPT_MIN_FRAMES")
 
 _STT_RECONNECT_ATTEMPTS = 3
+# A Saaras socket that the server closes with an account-level reason (credits
+# exhausted, quota, auth) is NOT transient: reconnecting just gets the same
+# close a few ms later. Observed live 2026-12-12 ("Credits exhausted", close
+# 1003 right after a successful connect): send_audio() reconnected ~10x/s for
+# the whole call and the caller heard nothing. Such closes now raise one
+# "failed" event and pause reconnects for this long.
+_STT_TERMINAL_BACKOFF_S = float(os.environ.get("SARVAM_STT_TERMINAL_BACKOFF_S", "30"))
+_STT_TERMINAL_MARKERS = ("credit", "quota", "unauthor", "forbidden", "invalid api key", "subscription")
+# A connection that dies this soon after opening, having delivered nothing,
+# counts as a failed attempt (so repeated instant drops reach "failed" too).
+_STT_SHORT_LIVED_S = 2.0
 _STT_KEEPALIVE_IDLE_S = 5.0
 _TTS_PING_INTERVAL_S = 20.0
 # Voice-consistency guard for LONG utterances (the closing briefing): a single
@@ -222,6 +233,8 @@ class SaarasStream:
         self._last_send = 0.0
         self._consecutive_failures = 0
         self._closed = False
+        self._blocked_until = 0.0
+        self._connected_at = 0.0
 
     def _url(self) -> str:
         params = {
@@ -241,14 +254,23 @@ class SaarasStream:
         if self._ws is not None:
             return
         self._ws = await _ws_connect(self._url())
+        self._connected_at = time.monotonic()
         self._reader_task = asyncio.create_task(self._reader(self._ws))
         if self._keepalive_task is None:
             self._keepalive_task = asyncio.create_task(self._keepalive())
         logger.info("Saaras STT connected (model=%s, language=%s)", STT_MODEL, self._language)
 
+    async def _fail(self, message: str, terminal: bool) -> None:
+        self._consecutive_failures = 0
+        if terminal:
+            self._blocked_until = time.monotonic() + _STT_TERMINAL_BACKOFF_S
+        await self._events.put({"kind": "failed", "message": message})
+
     async def _reader(self, ws) -> None:
+        got_data = False
         try:
             async for raw in ws:
+                got_data = True
                 try:
                     msg = json.loads(raw)
                 except Exception:
@@ -267,8 +289,26 @@ class SaarasStream:
                         await self._events.put({"kind": "speech_end"})
                 elif mtype == "error":
                     logger.error("Saaras STT server error: %s", data)
-        except Exception:
+        except Exception as e:
+            reason = str(e).lower()
+            if any(m in reason for m in _STT_TERMINAL_MARKERS):
+                logger.error("Saaras STT closed for an account-level reason (%s) — pausing reconnects %.0fs",
+                             str(e)[:160], _STT_TERMINAL_BACKOFF_S)
+                if self._ws is ws:
+                    self._ws = None
+                if not self._closed:
+                    await self._fail("Speech recognition is unavailable (provider account).", terminal=True)
+                return
             logger.warning("Saaras STT reader ended (connection lost)", exc_info=True)
+            if not got_data and time.monotonic() - self._connected_at < _STT_SHORT_LIVED_S:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= _STT_RECONNECT_ATTEMPTS and not self._closed:
+                    if self._ws is ws:
+                        self._ws = None
+                    logger.error("Saaras STT dropped %d connections instantly — giving up for now",
+                                 self._consecutive_failures)
+                    await self._fail("Speech recognition connection failed repeatedly.", terminal=True)
+                    return
         finally:
             if self._ws is ws:
                 self._ws = None  # send_audio() will reconnect on the next chunk
@@ -297,12 +337,15 @@ class SaarasStream:
         """Forward one PCM chunk, transparently (re)connecting as needed."""
         if self._closed or not chunk:
             return
+        if time.monotonic() < self._blocked_until:
+            return  # account-level failure: drop audio instead of hammering reconnects
         for _ in range(2):  # current socket, then one fresh reconnect
             try:
                 if self._ws is None:
                     await self.connect()
                 await self._send_chunk(self._ws, chunk)
-                self._consecutive_failures = 0
+                if time.monotonic() - self._connected_at >= _STT_SHORT_LIVED_S:
+                    self._consecutive_failures = 0  # only a connection that stayed up proves recovery
                 return
             except Exception:
                 self._ws = None

@@ -3430,4 +3430,25 @@ check("#LATENCY drifted update_form_field call is actually recorded in the form 
       _lat_asyncio.run(_lat_drift_recorded()))
 # ── end voice latency section ──────────────────────────────────────────────────
 
+# ── #SAARAS account-level close (credits exhausted) → one "failed", no reconnect storm ──
+from severity_engine import sarvam_speech as _ss
+class _ClosingWS:
+    def __aiter__(self): return self
+    async def __anext__(self):
+        raise Exception("received 1003 (unsupported data) Credits exhausted. Add credits in the API Dashboard.")
+async def _saaras_credit_case():
+    st = _ss.SaarasStream("hi-IN")
+    st._connected_at = __import__("time").monotonic()
+    ws = _ClosingWS(); st._ws = ws
+    await st._reader(ws)
+    ev = await st.get_event(timeout=0.2)
+    connects = []
+    async def _no_connect(): connects.append(1)
+    st.connect = _no_connect
+    await st.send_audio(b"\x00\x00" * 160)
+    return ev, connects, st._ws
+_ev_s, _conn_s, _ws_s = asyncio.run(_saaras_credit_case())
+check("#SAARAS 'Credits exhausted' close → one failed event (caller is told), reconnects paused",
+      _ev_s and _ev_s.get("kind") == "failed" and _conn_s == [] and _ws_s is None)
+
 print("\nALL TESTS PASSED")
