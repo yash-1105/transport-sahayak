@@ -106,6 +106,11 @@ The whole stack runs on one office server as Docker Compose project **`transport
   model. Its `language` header rejects `hi` → sent only for en-IN, auto-detect otherwise. Measured live:
   final ~3.4 s after a pause (vs ~0.6 s with Saaras); English/code-mixed more accurate, Hindi slightly
   less. Client `STOP_GRACE_MS` (15 s) must stay above `VOICE_STT_FINAL_WAIT_S` (12 s).
+- **Sarvam out of credits (2026-12-12):** Saaras accepts the socket, then closes it with 1003 "Credits
+  exhausted"; Bulbul returns "Credits exhausted"/HTTP 402. `SaarasStream` now treats account-level closes
+  as terminal (one `failed` event → spoken/on-screen STT-failure line, reconnects paused
+  `SARVAM_STT_TERMINAL_BACKOFF_S`=30 s) instead of reconnecting ~10×/s. Voicebots need credits topped up
+  before any live voice test; standalone STT (Novita) is unaffected.
 - **Backups:** `deploy/scripts/backup-daily.sh` (cron 02:17: disk preflight ≥25 GB reserve, GPG AES-256
   single archive, plaintext shredded, keep 14 / ≤2 GB, LAST_STATUS + syslog) and `verify-backup.sh`
   (cron Sun 03:17: restores into `--network none` tmpfs scratch Postgres, compares row counts). Key:
