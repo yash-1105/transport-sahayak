@@ -44,6 +44,7 @@ prompt or completion text (no PII in logs).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -311,6 +312,39 @@ def _strip_think(text: str) -> str:
     return text.strip()
 
 
+_DRAIN_AFTER_DONE_S = float(os.environ.get("NOVITA_DRAIN_AFTER_DONE_S", "0.25"))
+
+
+async def _drain_after_done(lines) -> None:
+    """Consume whatever follows `data: [DONE]` (normally nothing but the
+    chunked-encoding terminator) so the keep-alive connection returns to the
+    pool. Never raises; gives up after _DRAIN_AFTER_DONE_S (the connection is
+    then simply discarded, exactly as before)."""
+    async def _rest():
+        async for _ in lines:
+            pass
+    try:
+        await asyncio.wait_for(_rest(), timeout=_DRAIN_AFTER_DONE_S)
+    except Exception:
+        pass
+
+
+def voice_http_client(timeout: float) -> httpx.AsyncClient:
+    """The persistent per-call-session Novita client used by the voice
+    dispatchers. httpx's default keepalive_expiry is 5 s, but a voice turn
+    (caller speaks + agent speaks) is almost always longer than that, so the
+    pooled connection used to expire between EVERY turn and each turn paid a
+    new TCP+TLS handshake. Novita's edge was measured (2026-12) to keep idle
+    connections open for >= 90 s, so keep them that long; a connection the
+    server closed meanwhile is detected by httpcore on checkout, and a failure
+    mid-request is covered by the dispatcher's existing retry/fallback."""
+    return httpx.AsyncClient(
+        timeout=timeout,
+        limits=httpx.Limits(max_keepalive_connections=4,
+                            keepalive_expiry=float(os.environ.get("VOICE_LLM_KEEPALIVE_S", "90"))),
+    )
+
+
 async def llm_generate(messages: list, tools: list, *, task: str = "chat", max_tokens: int = 300,
                        temperature: Optional[float] = None, timeout: Optional[float] = None,
                        client: Optional[httpx.AsyncClient] = None, model: Optional[str] = None) -> NormalizedResult:
@@ -347,11 +381,20 @@ async def llm_generate(messages: list, tools: list, *, task: str = "chat", max_t
             if r.status_code != 200:
                 detail = (await r.aread())[:200]
                 raise LLMReasoningError(f"HTTP {r.status_code}: {detail!r}")
-            async for line in r.aiter_lines():
+            lines = r.aiter_lines()
+            async for line in lines:
                 if not line or not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
+                    # Read the (already in-flight) end of the HTTP body before
+                    # leaving the `async with`: closing a response that was not
+                    # read to EOF makes httpcore DISCARD the connection, so every
+                    # call paid a fresh TCP+TLS handshake even on a persistent
+                    # per-session client (measured live 2026-12: 100% of voice
+                    # calls opened a new connection). Bounded so a server that
+                    # holds the stream open can never add more than this.
+                    await _drain_after_done(lines)
                     break
                 try:
                     d = json.loads(payload)

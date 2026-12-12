@@ -382,10 +382,15 @@ function IncidentTypePicker({
   const [phase, setPhase] = useState<PickerPhase>({ kind: "idle" });
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const phaseRef = useRef<PickerPhase["kind"]>("idle");
-  phaseRef.current = phase.kind;
+  // Mirror the committed phase into the ref. Declared before the effects below
+  // so it runs first in each commit (same value the old render-time write gave).
+  useEffect(() => {
+    phaseRef.current = phase.kind;
+  });
 
   // If parent clears value (form reset), go back to idle
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional sync to a parent-driven reset; must run in effect order before the auto-detect effect below reads phaseRef
     if (!value) setPhase({ kind: "idle" });
   }, [value]);
 
@@ -401,6 +406,7 @@ function IncidentTypePicker({
       return;
     }
 
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- shows the "guessing" indicator for the debounced /api/guess request started right below
     setPhase({ kind: "guessing" });
     timerRef.current = setTimeout(async () => {
       try {
@@ -873,17 +879,20 @@ function VoiceSection({
   const [polishing, setPolishing] = useState(false);
   const [polishedText, setPolishedText] = useState<string | null>(null);
 
+  // Reset polished text when transcript is cleared (new recording). Adjusted
+  // during render (React's "adjust state when a prop changes" pattern).
+  const [prevTranscript, setPrevTranscript] = useState(voice.transcript);
+  if (voice.transcript !== prevTranscript) {
+    setPrevTranscript(voice.transcript);
+    if (!voice.transcript) setPolishedText(null);
+  }
+
   // The displayed transcript: polished version if available, else raw from hook
   const displayTranscript = polishedText ?? voice.transcript;
 
   useEffect(() => {
     onTranscriptReady(displayTranscript);
   }, [displayTranscript, onTranscriptReady]);
-
-  // Reset polished text when transcript is cleared (new recording)
-  useEffect(() => {
-    if (!voice.transcript) setPolishedText(null);
-  }, [voice.transcript]);
 
   async function handlePolish() {
     if (!voice.transcript || polishing) return;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { GeoPoint } from "@/lib/types";
 import { reverseGeocode } from "@/lib/geocode";
 import { ticketedWsUrl } from "@/lib/wsTicket";
@@ -384,7 +384,12 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
   }, []);
 
   const callbacksRef = useRef(callbacks);
-  callbacksRef.current = callbacks;
+  // Keep the latest callbacks for the WS message handler. Synced in a layout
+  // effect (runs synchronously at commit, before any later WS message can be
+  // handled) instead of being written during render.
+  useLayoutEffect(() => {
+    callbacksRef.current = callbacks;
+  });
 
   useEffect(() => {
     const goOffline = () => setOffline(true);
@@ -962,7 +967,9 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
   );
 
   const connect = useCallback(
-    (locale: VoiceLocale, sessionId: number, isReconnect: boolean) => {
+    // Named so the reconnect timers below can recurse on this same function
+    // without referencing `connect` inside its own initializer.
+    function connectSelf(locale: VoiceLocale, sessionId: number, isReconnect: boolean) {
       const isStale = () => sessionId !== sessionIdRef.current;
       setStatus(isReconnect ? "reconnecting" : "connecting");
       if (isReconnect && metricsRef.current) metricsRef.current.reconnects += 1;
@@ -974,7 +981,7 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
           const delay = RECONNECT_DELAYS_MS[reconnectAttemptRef.current] ?? 4000;
           reconnectAttemptRef.current += 1;
           setTimeout(() => {
-            if (!isStale() && !intentionalStopRef.current) connect(localeRef.current, sessionId, true);
+            if (!isStale() && !intentionalStopRef.current) connectSelf(localeRef.current, sessionId, true);
           }, delay);
           return;
         }
@@ -1055,12 +1062,20 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
           }, remainingS * 1000 + 300);
           return;
         }
+        // Policy closes from app.py — not authorised (4401), session time
+        // limit (4408), server at capacity (4429). Reconnecting would just
+        // repeat the refusal (or silently restart a capped session), so stop
+        // and keep the server's own error message on screen.
+        if (ev.code === 4401 || ev.code === 4408 || ev.code === 4429) {
+          setStatus("error");
+          return;
+        }
         if (reconnectAttemptRef.current < MAX_RECONNECT_ATTEMPTS) {
           const delay = RECONNECT_DELAYS_MS[reconnectAttemptRef.current] ?? 4000;
           reconnectAttemptRef.current += 1;
           setStatus("reconnecting");
           setTimeout(() => {
-            if (!isStale() && !intentionalStopRef.current) connect(localeRef.current, sessionId, true);
+            if (!isStale() && !intentionalStopRef.current) connectSelf(localeRef.current, sessionId, true);
           }, delay);
         } else {
           setStatus("error");

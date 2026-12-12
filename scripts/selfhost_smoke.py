@@ -69,9 +69,14 @@ def main():
     s, p, _ = anon.req("GET", "/api/health")
     check("web health + DB", s == 200 and p.get("ok") and p.get("db"), p)
     s, p, _ = anon.req("GET", "/exotel/health")
-    check("exotel health (token auth, self-hosted geocoding)",
-          s == 200 and p.get("config", {}).get("stream_auth") == "token"
-          and p.get("config", {}).get("self_hosted_geocoding"), p)
+    if BASE.startswith("https://"):
+        # The public HTTPS vhost deliberately does not expose the (deferred)
+        # Exotel phone line — deploy/host-nginx/transport-sahayak.conf.
+        check("exotel NOT publicly exposed via the HTTPS ingress (404)", s == 404, (s, str(p)[:80]))
+    else:
+        check("exotel health (token auth, self-hosted geocoding)",
+              s == 200 and p.get("config", {}).get("stream_auth") == "token"
+              and p.get("config", {}).get("self_hosted_geocoding"), p)
     s, p, _ = anon.req("GET", "/", headers={"accept": "text/html"})
     check("frontend renders", s == 200 and "Transport Sahayak" in str(p), s)
     s, p, _ = anon.req("GET", "/map/style.json")
@@ -97,6 +102,11 @@ def main():
     pw = secrets.token_urlsafe(14)
     s, p, _ = cit.req("POST", "/api/auth/signup", {"email": email, "password": pw, "fullName": "Smoke Citizen"})
     check("citizen signup → session", s in (200, 201) and p.get("user", {}).get("role") == "citizen", (s, p))
+    if BASE.startswith("https://"):
+        ck = [c for c in cit.jar if c.name == "ts_session"]
+        check("session cookie is Secure + HttpOnly over HTTPS",
+              ck and ck[0].secure and ck[0].has_nonstandard_attr("HttpOnly"),
+              [(c.name, c.secure, c._rest) for c in cit.jar])
     s, p, _ = cit.req("POST", "/api/auth/signup", {"email": email, "password": pw})
     check("duplicate signup rejected (409)", s == 409, (s, p))
     s, p, _ = cit.req("GET", "/api/auth/session")

@@ -103,6 +103,20 @@ const LAYER_COLOR: Record<string, { color: string; strokeColor: string }> = {
   ...Object.fromEntries(ACCIDENT_LAYERS.map((l) => [l.key, { color: l.color, strokeColor: l.strokeColor }])),
 };
 
+// Most recent REPORT_CREATED entry's location/label (scans newest → oldest).
+// Module-level so the React Compiler can preserve the useMemo that calls it.
+function latestReportedIncident(
+  entries: ReturnType<typeof useEventLog.getState>["entries"]
+): { location: GeoPoint; label: string } | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type === "REPORT_CREATED") {
+      const r = entries[i].payload as AccidentReport;
+      return { location: r.location, label: r.locationLabel };
+    }
+  }
+  return null;
+}
+
 // ── Marker icon SVGs (14×14 viewBox, white on coloured background) ────────────
 
 function HospitalIcon() {
@@ -679,10 +693,9 @@ export default function MapView() {
   // Network tab is operator-only (Signals/Aggregator dispatch dashboard).
   const isOperator = useIsOperator();
   // Never let a non-operator sit on NETWORK (e.g. via stale state after sign-out
-  // or a role change) — fall back to Services.
-  useEffect(() => {
-    if (tab === "NETWORK" && !isOperator) setTab("SERVICES");
-  }, [tab, isOperator]);
+  // or a role change) — fall back to Services. Adjusted during render (React's
+  // "adjust state when a prop changes" pattern) rather than in an effect.
+  if (tab === "NETWORK" && !isOperator) setTab("SERVICES");
   // Only Hospitals / Ambulance / Fire / Towing start ON (design default).
   const [activeServices, setActiveServices] = useState<Set<ServiceLayerType>>(
     new Set(SERVICE_LAYERS.filter((l) => l.defaultOn).map((l) => l.key))
@@ -752,15 +765,7 @@ export default function MapView() {
   // Derive committed incident location from event log so the pin always appears —
   // including SOS mode, where geolocation runs inside ReportPanel and never
   // propagates back to MapView's pinnedLocation state.
-  const activeIncident = useMemo(() => {
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i].type === "REPORT_CREATED") {
-        const r = entries[i].payload as AccidentReport;
-        return { location: r.location, label: r.locationLabel };
-      }
-    }
-    return null;
-  }, [entries]);
+  const activeIncident = useMemo(() => latestReportedIncident(entries), [entries]);
 
   // Show the user's live map-pin while picking; fall back to the committed incident.
   const incidentPinLocation: GeoPoint | null = pinnedLocation ?? activeIncident?.location ?? null;

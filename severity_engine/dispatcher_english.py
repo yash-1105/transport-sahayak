@@ -50,6 +50,14 @@ from .dispatcher_live import _RECONNECT_APOLOGY
 _EN_OPENING_LINE = "Welcome to the one zero three three Highway Helpline of India."
 _EN_OPENING_FALLBACK_QUESTION = "Please tell me, how can I help you?"
 _EN_HOLD_LINE = "Please stay with me for just a moment while I put this together for you."
+# Post-submit acknowledgment composed in code (see dispatcher_hindi
+# _L_SUBMIT_ACK): the next_step script of _tool_submit_incident, in the wording
+# the model itself used in live runs -- "registered" + "checking which services
+# are responding" + "stay on the line", never dispatched / on the way / ETA.
+_EN_SUBMIT_ACK = (
+    "Your report has been registered, and I'm now checking which emergency services "
+    "are responding -- please stay on the line for just a moment."
+)
 
 _EN_REPROMPT_LINES = [
     "Are you still there? Please tell me, what has happened?",
@@ -188,6 +196,7 @@ class EnglishDispatcherSession(HindiDispatcherSession):
     _L_OPENING_LINE = _EN_OPENING_LINE
     _L_OPENING_FALLBACK_QUESTION = _EN_OPENING_FALLBACK_QUESTION
     _L_HOLD_LINE = _EN_HOLD_LINE
+    _L_SUBMIT_ACK = _EN_SUBMIT_ACK
     _L_CANONICAL_QUESTIONS = _EN_CANONICAL_QUESTIONS
     _L_FAST_ACK_NEUTRAL = _EN_FAST_ACK_NEUTRAL
     _L_FAST_ACK_CRITICAL = _EN_FAST_ACK_CRITICAL

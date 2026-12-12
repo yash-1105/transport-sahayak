@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Generated design-handoff runtime bundle ("do not edit"), not app code.
+    "design_handoff_ui_redesign/support.js",
   ]),
 ]);
 

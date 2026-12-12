@@ -10,9 +10,19 @@ interface BeforeInstallPromptEvent extends Event {
 export default function InstallPWA() {
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
-  const [isIOS, setIsIOS] = useState(false);
+  // Client-only component (MapView is an ssr:false dynamic import), so these
+  // can be read synchronously as initial state instead of set in an effect.
+  const [isIOS] = useState(
+    () =>
+      /iphone|ipad|ipod/i.test(navigator.userAgent) &&
+      !(window.navigator as { standalone?: boolean }).standalone
+  );
   const [showIOSHint, setShowIOSHint] = useState(false);
-  const [installed, setInstalled] = useState(false);
+  // Already installed as standalone PWA — hide the button
+  const [standaloneAtMount] = useState(
+    () => window.matchMedia("(display-mode: standalone)").matches
+  );
+  const [installed, setInstalled] = useState(standaloneAtMount);
 
   useEffect(() => {
     // Register service worker
@@ -20,16 +30,7 @@ export default function InstallPWA() {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
 
-    // Already installed as standalone PWA — hide the button
-    if (window.matchMedia("(display-mode: standalone)").matches) {
-      setInstalled(true);
-      return;
-    }
-
-    const ios =
-      /iphone|ipad|ipod/i.test(navigator.userAgent) &&
-      !(window.navigator as { standalone?: boolean }).standalone;
-    setIsIOS(ios);
+    if (standaloneAtMount) return;
 
     const handler = (e: Event) => {
       e.preventDefault();
@@ -37,7 +38,7 @@ export default function InstallPWA() {
     };
     window.addEventListener("beforeinstallprompt", handler);
     return () => window.removeEventListener("beforeinstallprompt", handler);
-  }, []);
+  }, [standaloneAtMount]);
 
   if (installed) return null;
 

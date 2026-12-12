@@ -50,6 +50,7 @@ export default function OperatorAmbiguityReview({
       if (res.ok) setReviews((await res.json()) as ReviewRow[]);
     } catch { /* best-effort */ }
   }, []);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount; setReviews only runs after the awaited fetch resolves
   useEffect(() => { void loadReviews(); }, [loadReviews]);
 
   const reviewMap = useMemo(() => {

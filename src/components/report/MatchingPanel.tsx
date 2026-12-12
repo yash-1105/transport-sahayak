@@ -460,6 +460,7 @@ function DispatchSection({
       .map((e) => e.payload as DispatchRecord)
       .filter((d) => d.reportId === incident.id && (d.dispatchedTo === "HOSPITAL" || d.dispatchedTo === "POLICE"));
     if (prior.length > 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot (ref-guarded) restore of prior DISPATCH_SENT records from the external event-log store on remount
       setSent(prior.map((d) => ({
         id: d.entityId,
         to: d.entityName,

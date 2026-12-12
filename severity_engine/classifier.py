@@ -42,6 +42,7 @@ _STOP = {
     # tokens without them (wild/animal/rescue, mass/event, school/bus/child,
     # fog/visibility) -- verified against the corpus when adding this.
     "injured", "injury", "injuries", "casualty", "casualties", "hurt", "wounded",
+    "blood", "bleeding", "bleed",  # symptoms, same rule: "bahut blood aa raha hai" was confidently "Diabetic Hypoglycaemic Episode"
 }
 _word_re = re.compile(r"[a-z0-9]+")
 

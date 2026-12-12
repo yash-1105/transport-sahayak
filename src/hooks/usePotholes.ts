@@ -23,6 +23,7 @@ export function usePotholes() {
     }
   }, []);
 
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount; synchronous setLoading(true)/setError(false) are no-ops at mount (initial values)
   useEffect(() => { fetch_(); }, [fetch_]);
 
   return { potholes, loading, error, refetch: fetch_ };

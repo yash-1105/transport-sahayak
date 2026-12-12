@@ -2719,4 +2719,715 @@ check("#NOVITA update_form_field without `field` but with only text_value record
 check("#NOVITA ambiguous bare number_value (vehicles vs casualties) is still rejected, never guessed",
       _r3.get("ok") is False and "field is required" in _r3.get("error", ""))
 
+
+# ── #STT standalone /ws/voice on Novita: segmentation + ordering (network-free) ──
+import math as _m, struct as _st
+from severity_engine import voice_stream as _vs
+def _tone(sec, amp=3000, f=220):
+    n = int(16000 * sec)
+    return b"".join(_st.pack("<h", int(amp * _m.sin(2 * _m.pi * f * i / 16000))) for i in range(n))
+def _sil(sec):
+    return b"\x00\x00" * int(16000 * sec)
+_sg = _vs.Segmenter()
+_segs = []
+_audio = _sil(0.5) + _tone(1.5) + _sil(1.0) + _tone(2.0) + _sil(1.0)
+for _i in range(0, len(_audio), 3200):
+    _segs += _sg.feed(_audio[_i:_i + 3200])
+_tail = _sg.flush()
+check("#STT VAD splits two utterances at the pause, nothing left open",
+      len(_segs) == 2 and _tail is None and all(1.4 < len(x) / 32000 < 2.8 for x in _segs))
+_sg = _vs.Segmenter()
+check("#STT VAD ignores a 100 ms click (no request for noise)",
+      _sg.feed(_sil(0.5) + _tone(0.1) + _sil(1.5)) == [] and _sg.flush() is None)
+_sg = _vs.Segmenter()
+_speechy = (_tone(0.2) + _sil(0.06)) * 120          # ~31 s of fluent "syllables", no pause
+_long = _sg.feed(_speechy)
+_rest = _sg.flush()
+check("#STT forced cut bounds segment length and loses no audio (disjoint, no overlap)",
+      len(_long) == 1 and len(_long[0]) / 32000 <= _vs._MAX_SEGMENT_S + 0.05
+      and _rest is not None and len(_long[0]) + len(_rest) == len(_speechy))
+_sg = _vs.Segmenter()
+_hum = _sg.feed(_sil(0.2) + _tone(8.0, amp=900))     # constant background hum, not speech
+check("#STT constant background hum is absorbed by the adaptive noise floor (at most one short segment, not 8 s)",
+      len(_hum) <= 1 and all(len(x) / 32000 < 3.0 for x in _hum) and not _sg.in_speech)
+_sg = _vs.Segmenter()
+_open = _sg.feed(_sil(0.3) + _tone(1.2))
+check("#STT end-of-audio mid-utterance flushes the open segment", _open == [] and _sg.flush() is not None)
+
+async def _stt_run(audio, fake):
+    async def gen():
+        for i in range(0, len(audio), 3200):
+            yield audio[i:i + 3200]
+    return [e async for e in _vs.stream_transcripts(gen(), "hi-IN", transcribe=fake)]
+_os.environ["NOVITA_API_KEY"] = "test-dummy"
+_calls = []
+async def _fake_order(wav, lang, stats=None):
+    n = len(_calls); _calls.append(lang)
+    await asyncio.sleep(0.3 if n == 0 else 0.01)   # first segment finishes LAST
+    return ["पहला वाक्य", "", "third"][n]
+_three = _sil(0.3) + _tone(1.0) + _sil(1.0) + _tone(1.0) + _sil(1.0) + _tone(1.0) + _sil(0.2)
+_ev = asyncio.run(_stt_run(_three, _fake_order))
+check("#STT finals come out in audio order even when requests complete out of order; empty skipped",
+      [e.get("text") for e in _ev] == ["पहला वाक्य", "third"] and all(e["type"] == "final" for e in _ev)
+      and len(_calls) == 3 and _calls[0] == "hi-IN")
+_n2 = []
+async def _fake_fail(wav, lang, stats=None):
+    _n2.append(1)
+    if len(_n2) == 1:
+        raise _vs.TranscriptionError("HTTP 503")
+    return "second ok"
+_ev = asyncio.run(_stt_run(_sil(0.3) + _tone(1.0) + _sil(1.0) + _tone(1.0) + _sil(1.0), _fake_fail))
+check("#STT a failed segment yields an explicit error (no invented text) and later segments still arrive",
+      [e["type"] for e in _ev] == ["error", "final"] and _ev[1]["text"] == "second ok")
+check("#STT silence-only session sends no request and no events",
+      asyncio.run(_stt_run(_sil(3.0), _fake_fail)) == [] and len(_n2) == 2)
+_os.environ.pop("NOVITA_API_KEY", None)
+def _raises_cred():
+    try:
+        asyncio.run(_stt_run(_sil(0.1), _fake_fail))
+    except _vs.SpeechCredentialsError:
+        return True
+    return False
+check("#STT missing NOVITA_API_KEY is reported as not configured (SpeechCredentialsError)", _raises_cred())
+
+# ── #PUBLIC WS session caps (duration + concurrency) for the public HTTPS URL ──
+class _CapWS:
+    def __init__(self): self.sent, self.closed = [], None
+    async def send_json(self, p): self.sent.append(p)
+    async def close(self, code=1000): self.closed = code
+async def _cap_checks():
+    import app as _a
+    w1 = _CapWS()
+    _a._WS_MAX_SESSION_S["chat"] = 0.05
+    await _a._run_bounded(w1, "chat", asyncio.sleep(5))
+    w2 = _CapWS()
+    _saved = _a._ws_active; _a._ws_active = _a._WS_MAX_CONCURRENT
+    ran = []
+    async def _never(): ran.append(1)
+    await _a._run_bounded(w2, "dispatcher", _never())
+    _a._ws_active = _saved
+    w3 = _CapWS()
+    async def _ok(): ran.append(2)
+    await _a._run_bounded(w3, "voice", _ok())
+    return w1, w2, w3, ran, _a._ws_active
+_w1, _w2, _w3, _ran, _act = asyncio.run(_cap_checks())
+check("#PUBLIC a WS session past its time limit is told so and closed (4408)",
+      _w1.closed == 4408 and _w1.sent and "time limit" in _w1.sent[0]["message"])
+check("#PUBLIC over the concurrent-session cap: refused with a message (4429), session never started",
+      _w2.closed == 4429 and 1 not in _ran and "busy" in _w2.sent[0]["message"])
+check("#PUBLIC a normal session runs and the active counter returns to its prior value",
+      2 in _ran and _w3.closed is None and _act == 0)
+
+# ═════════════════════════════════════════════════════════════════════════════
+# CHAT RELIABILITY + LATENCY (2026-12 live chat eval) — network-free.
+# Each case below reproduces a failure measured live against the REAL
+# TextChatSession (fake browser, real Novita) — see dispatcher_chat.py comments.
+# ═════════════════════════════════════════════════════════════════════════════
+import asyncio as _cr_aio
+from severity_engine import dispatcher_chat as _cr
+from severity_engine.llm_reasoning import NormalizedResult as _CR_NR, NormalizedToolCall as _CR_NTC
+
+
+class _CrWS:
+    def __init__(self): self.sent = []
+    async def send_json(self, p): self.sent.append(p)
+
+
+def _cr_scripted(session, rounds):
+    """Patch llm_generate with a scripted sequence; returns the call log."""
+    log = []
+    async def fake(messages, tools, **kw):
+        log.append({"tools": bool(tools), "n": len(messages)})
+        r = rounds[min(len(log) - 1, len(rounds) - 1)]
+        return r
+    return fake, log
+
+
+async def _cr_run_reason(session, rounds, text):
+    fake, log = _cr_scripted(session, rounds)
+    orig = _cr.llm_generate
+    _cr.llm_generate = fake
+    try:
+        reply = await session._reason(text)
+    finally:
+        _cr.llm_generate = orig
+    return reply, log
+
+# 1) A pure "nearest X?" question never feeds the incident-type backstop
+#    (live: "petrol pump nearby" -> "Highway Petrol Pump / Fuel Station Fire").
+check("#CHATFIX pure facility questions are recognised; incident narratives are not",
+      _cr._is_pure_facility_query("Thanks. And is there a petrol pump nearby?")
+      and _cr._is_pure_facility_query("nearest tow truck please")
+      and _cr._is_pure_facility_query("Where's the nearest fire station?")
+      and not _cr._is_pure_facility_query("My car broke down, where's the nearest mechanic?")
+      and not _cr._is_pure_facility_query("There's a fire near the petrol pump")
+      and not _cr._is_pure_facility_query("A car hit a truck and two people are hurt"))
+
+
+async def _cr_facility_backstop():
+    ws = _CrWS(); s = _cr.TextChatSession(ws)
+    s.state.location = {"lat": 26.1, "lng": 91.8, "label": "x"}
+    async def fake_turn(text, opening=False): pass
+    s._turn = fake_turn
+    async def no_loc(): return {"status": "already_have_location", **s.state.location}
+    s._tool_get_current_location = no_loc
+    for t in ("Thanks. And is there a petrol pump nearby?", "nearest tow truck please", None):
+        s._inbound_text.put_nowait(t)
+    async def recv():
+        await _cr_aio.sleep(10); return {"type": "websocket.disconnect"}
+    ws.receive = recv
+    await s.run()
+    return s.state.sub_type, s.state.caller_transcript
+_cr_sub, _cr_tr = _cr_aio.run(_cr_facility_backstop())
+check("#CHATFIX facility questions leave no bogus incident type (backstop not fed)",
+      _cr_sub is None and "petrol" not in _cr_tr)
+
+# 2) find_nearest_facility with an unexpected argument returns a result instead
+#    of raising out of the turn (which used to kill the session).
+async def _cr_facility_extra_arg():
+    s = _cr.TextChatSession(_CrWS())   # no location -> needs_location, no browser round-trip
+    return await s._dispatch_tool("find_nearest_facility", {"facility_type": "hospital", "location": "here"})
+_cr_fx = _cr_aio.run(_cr_facility_extra_arg())
+check("#CHATFIX find_nearest_facility ignores unknown args (no TypeError out of the turn)",
+      isinstance(_cr_fx, dict) and _cr_fx.get("needs_location") is True)
+
+# 3) search_incident_type says whether the type is ON THE FORM (live: the model
+#    re-recorded it with update_form_field after almost every search).
+async def _cr_search_flag():
+    s = _cr.TextChatSession(_CrWS())
+    conf = await s._dispatch_tool("search_incident_type", {"description": "my car collided with another car"})
+    s2 = _cr.TextChatSession(_CrWS())
+    low = await s2._dispatch_tool("search_incident_type", {"description": "a truck overturned"})
+    return conf, low, s, s2
+_cr_conf, _cr_low, _cr_s1, _cr_s2 = _cr_aio.run(_cr_search_flag())
+check("#CHATFIX search_incident_type result carries recorded=true when applied, false when low-confidence",
+      _cr_conf.get("recorded") is True and _cr_s1.state.sub_type == _cr_conf["subType"]
+      and _cr_low.get("recorded") is False and _cr_s2.state.sub_type is None
+      and "next_question" in _cr_conf)
+
+# 4) Successful submit_incident -> fixed honest ack composed in code, NO extra round.
+async def _cr_submit_once():
+    ws = _CrWS(); s = _cr.TextChatSession(ws)
+    s.state.location = {"lat": 26.1, "lng": 91.8, "label": "x"}
+    await s._dispatch_tool("search_incident_type", {"description": "my car collided with another car"})
+    s.state.description = "Two cars collided"; s.state.casualties = 2
+    rounds = [_CR_NR("", [_CR_NTC("c1", "submit_incident", {})]),
+              _CR_NR("SHOULD NOT BE USED", [])]
+    reply, log = await _cr_run_reason(s, rounds, "please hurry")
+    return reply, log, s, ws
+_cr_rep, _cr_log, _cr_ss, _cr_sws = _cr_aio.run(_cr_submit_once())
+check("#CHATFIX submit turn: one Novita round, code-composed honest ack (critical lead), submitted frame sent",
+      len(_cr_log) == 1 and _cr_ss.state.submitted and "registered" in _cr_rep
+      and "being arranged" in _cr_rep and "SHOULD NOT" not in _cr_rep
+      and not re.search(r"dispatched|on its way|arriv", _cr_rep, re.I)
+      and any(f.get("type") == "submitted" for f in _cr_sws.sent)
+      and _cr_ss._history[-1].role == "model")
+
+# A gated (refused) submit is NOT short-circuited: the model gets its next round.
+async def _cr_submit_gated():
+    s = _cr.TextChatSession(_CrWS())
+    rounds = [_CR_NR("", [_CR_NTC("c1", "submit_incident", {})]), _CR_NR("Where did this happen?", [])]
+    return await _cr_run_reason(s, rounds, "send help")
+_cr_grep, _cr_glog = _cr_aio.run(_cr_submit_gated())
+check("#CHATFIX refused submit (missing essentials) still gets the model's own reply",
+      len(_cr_glog) == 2 and _cr_grep == "Where did this happen?")
+
+# 5) Fast path: ack written WITH successful form-filling calls + routine
+#    next_question -> canonical question appended in code (one round).
+async def _cr_fast():
+    s = _cr.TextChatSession(_CrWS())
+    s.state.location = {"lat": 26.1, "lng": 91.8, "label": "x"}
+    await s._dispatch_tool("search_incident_type", {"description": "my car collided with another car"})
+    s.state.description = "Two cars collided"
+    rounds = [_CR_NR("Thank you, I've noted that.", [_CR_NTC("c1", "update_form_field",
+                     {"field": "casualties", "number_value": 0})]), _CR_NR("SECOND ROUND", [])]
+    reply, log = await _cr_run_reason(s, rounds, "nobody is hurt")
+    nq = s._state_block()["next_question"]
+    return reply, log, nq
+_cr_frep, _cr_flog, _cr_fnq = _cr_aio.run(_cr_fast())
+check("#CHATFIX fast path: one round, model ack + canonical next question from code",
+      len(_cr_flog) == 1 and _cr_frep.startswith("Thank you, I've noted that.")
+      and _cr_frep.endswith(_cr._CHAT_QUESTIONS_EN[_cr_fnq]) and "SECOND" not in _cr_frep)
+
+# Fast-path guards: no ack text / ack with a question / failed tool / essential
+# hint / non-form tool -> normal second round.
+async def _cr_fast_guards():
+    out = []
+    cases = [
+        ("", [_CR_NTC("c1", "update_form_field", {"field": "casualties", "number_value": 0})], True),
+        ("Okay. Anyone hurt?", [_CR_NTC("c1", "update_form_field", {"field": "casualties", "number_value": 0})], True),
+        ("Okay.", [_CR_NTC("c1", "update_form_field", {"number_value": 3})], True),        # ok:False
+        ("Okay.", [_CR_NTC("c1", "update_form_field", {"field": "casualties", "number_value": 0})], False),  # no type yet -> essential hint
+        ("Okay.", [_CR_NTC("c1", "search_incident_categories", {})], True),
+    ]
+    for text, calls, with_type in cases:
+        s = _cr.TextChatSession(_CrWS())
+        s.state.location = {"lat": 26.1, "lng": 91.8, "label": "x"}
+        if with_type:
+            await s._dispatch_tool("search_incident_type", {"description": "my car collided with another car"})
+            s.state.description = "Two cars collided"
+        reply, log = await _cr_run_reason(s, [_CR_NR(text, calls), _CR_NR("MODEL REPLY", [])], "x")
+        out.append((len(log), reply))
+    return out
+_cr_guards = _cr_aio.run(_cr_fast_guards())
+check("#CHATFIX fast-path guards fall back to the model's second round",
+      all(n == 2 and r == "MODEL REPLY" for n, r in _cr_guards))
+
+# 6) Tool-round budget exhausted -> one final round WITHOUT tools (forced text),
+#    never the context-blind deterministic question (live: bus-overturn turn hit
+#    5 browse rounds and the user was asked "what happened?" again).
+async def _cr_budget():
+    s = _cr.TextChatSession(_CrWS())
+    browse = _CR_NR("", [_CR_NTC("c", "search_incident_categories", {})])
+    rounds = [browse] * _cr._MAX_TOOL_ROUNDS + [_CR_NR("I've noted a bus overturn — where did it happen?", [])]
+    return await _cr_run_reason(s, rounds, "a bus overturned")
+_cr_brep, _cr_blog = _cr_aio.run(_cr_budget())
+check("#CHATFIX round budget exhausted -> final forced-text round (no tools) supplies the reply",
+      len(_cr_blog) == _cr._MAX_TOOL_ROUNDS + 1 and _cr_blog[-1]["tools"] is False
+      and all(c["tools"] for c in _cr_blog[:-1]) and _cr_brep.startswith("I've noted a bus overturn"))
+
+# 7) Opening is code-composed (no Novita round), greeting first, mirrored in history.
+async def _cr_opening():
+    ws = _CrWS(); s = _cr.TextChatSession(ws)
+    calls = []
+    async def boom(*a, **k): calls.append(1); raise AssertionError("no LLM for the opening")
+    orig = _cr.llm_generate; _cr.llm_generate = boom
+    async def loc():
+        s.state.location = {"lat": 26.1, "lng": 91.8, "label": "Khanapara"}
+        return {"status": "ok", **s.state.location}
+    s._tool_get_current_location = loc
+    s._inbound_text.put_nowait(None)
+    async def recv():
+        await _cr_aio.sleep(10); return {"type": "websocket.disconnect"}
+    ws.receive = recv
+    try:
+        await s.run()
+    finally:
+        _cr.llm_generate = orig
+    texts = [f["text"] for f in ws.sent if f.get("type") == "assistant_text"]
+    return calls, texts, s, [f.get("state") for f in ws.sent if f.get("type") == "status"]
+_cr_ocalls, _cr_otexts, _cr_os, _cr_ostates = _cr_aio.run(_cr_opening())
+check("#CHATFIX opening: no Novita call, welcome line first, location confirmed, input enabled, in history",
+      not _cr_ocalls and len(_cr_otexts) == 1 and _cr_otexts[0].startswith(_cr._OPENING_TEXT)
+      and "Khanapara" in _cr_otexts[0] and "listening" in _cr_ostates
+      and _cr_os._history[-1].role == "model" and _cr_os._history[-1].parts[0].text == _cr_otexts[0])
+check("#CHATFIX opening without location asks for pin / typed place",
+      _cr._opening_reply(None).startswith(_cr._OPENING_TEXT) and "pin" in _cr._opening_reply(None))
+
+# 8) Typed landmark -> approximate location via self-hosted Nominatim only.
+check("#CHATFIX landmark queries: whole text, then area names before road words",
+      _cr._landmark_queries("GS Road, Khanapara, near the flyover")[:3]
+      == ["GS Road, Khanapara, near the flyover", "Khanapara", "GS Road"])
+
+import integrations.exotel.services as _cr_geo, integrations.exotel.config as _cr_geocfg
+async def _cr_landmark(nominatim_url, hits):
+    seen = []
+    async def fake_geo(q):
+        seen.append(q); return hits.get(q)
+    orig_geo, orig_url = _cr_geo.geocode_landmark, _cr_geocfg.NOMINATIM_URL
+    _cr_geo.geocode_landmark = fake_geo; _cr_geocfg.NOMINATIM_URL = nominatim_url
+    try:
+        s = _cr.TextChatSession(_CrWS())
+        r = await s._dispatch_tool("set_location_from_landmark", {"place": "GS Road, Khanapara, near the flyover"})
+    finally:
+        _cr_geo.geocode_landmark, _cr_geocfg.NOMINATIM_URL = orig_geo, orig_url
+    return r, s.state.location, seen
+_cr_hit = {"Khanapara": {"lat": 26.125, "lng": 91.81, "label": "Khanapara, Dispur"}}
+_cr_lr, _cr_lloc, _cr_lseen = _cr_aio.run(_cr_landmark("http://nominatim:8080", _cr_hit))
+check("#CHATFIX typed landmark sets an APPROXIMATE location from the self-hosted lookup",
+      _cr_lr.get("ok") is True and _cr_lr.get("approximate") is True
+      and _cr_lloc == {"lat": 26.125, "lng": 91.81, "label": "Khanapara, Dispur"} and _cr_lseen[-1] == "Khanapara")
+_cr_lr2, _cr_lloc2, _cr_lseen2 = _cr_aio.run(_cr_landmark("http://nominatim:8080", {}))
+check("#CHATFIX typed landmark not found -> ok:false, nothing recorded (never invented)",
+      _cr_lr2.get("ok") is False and _cr_lloc2 is None and len(_cr_lseen2) <= 4)
+_cr_lr3, _cr_lloc3, _cr_lseen3 = _cr_aio.run(_cr_landmark("https://nominatim.openstreetmap.org", _cr_hit))
+check("#CHATFIX typed landmark never queries the PUBLIC Nominatim",
+      _cr_lr3.get("ok") is False and _cr_lloc3 is None and not _cr_lseen3)
+check("#CHATFIX set_location_from_landmark is declared to the chat model",
+      any(t["function"]["name"] == "set_location_from_landmark" for t in _cr.TextChatSession(_CrWS())._openai_tools))
+
+# 9) update_form_field with the borrowed `description=` parameter (live,
+#    hy4-flash) records the description instead of a TypeError + retry loop.
+async def _cr_desc_alias():
+    s = _cr.TextChatSession(_CrWS())
+    r1 = await s._dispatch_tool("update_form_field", {"field": "description", "description": "Bike fell on NH-27"})
+    r2 = await s._dispatch_tool("update_form_field", {"field": "casualties", "value": "2", "location": "x"})
+    return r1, r2, s
+_cr_d1, _cr_d2, _cr_ds = _cr_aio.run(_cr_desc_alias())
+check("#CHATFIX update_form_field(description=...) alias records the description (no TypeError)",
+      _cr_d1.get("ok") is True and _cr_ds.state.description == "Bike fell on NH-27")
+check("#CHATFIX update_form_field value alias + unknown arg: value applied, unknown arg reported not fatal",
+      _cr_d2.get("ok") is True and _cr_ds.state.casualties == 2 and _cr_d2.get("ignored_arguments") == ["location"])
+# 10) A map pin / GPS replaces an APPROXIMATE typed-landmark location (live: the
+#     pin was ignored as "already_have_location" and the model said "pin recorded").
+async def _cr_pin_over_approx(browser_has_pin):
+    ws = _CrWS(); s = _cr.TextChatSession(ws)
+    s.state.location = {"lat": 26.09, "lng": 91.87, "label": "Jorabat"}; s._location_approx = True
+    task = _cr_aio.ensure_future(s._dispatch_tool("get_current_location", {}))
+    for _ in range(50):
+        await _cr_aio.sleep(0)
+        req = next((f for f in ws.sent if f.get("type") == "request_location"), None)
+        if req:
+            break
+    fut = s._pending_location.pop(req["requestId"])
+    if browser_has_pin:
+        s.state.location = {"lat": 26.12, "lng": 91.88, "label": "pin"}
+        fut.set_result({"status": "ok", **s.state.location})
+    else:
+        fut.set_result({"status": "unavailable", "error": "denied"})
+    return await task, s
+_cr_p1, _cr_ps1 = _cr_aio.run(_cr_pin_over_approx(True))
+_cr_p2, _cr_ps2 = _cr_aio.run(_cr_pin_over_approx(False))
+check("#CHATFIX map pin replaces an approximate typed location; no pin keeps it and says so",
+      _cr_p1.get("status") == "ok" and _cr_ps1.state.location["label"] == "pin" and not _cr_ps1._location_approx
+      and _cr_p2.get("kept_approximate_location") == "Jorabat" and _cr_ps2.state.location["label"] == "Jorabat"
+      and _cr_ps2._location_approx)
+
+def _cr_approx_ack():
+    s = _cr.TextChatSession(_CrWS())
+    s.state.location = {"lat": 26.1, "lng": 91.8, "label": "Khanapara, Dispur"}; s._location_approx = True
+    return s._compose_submit_reply("")
+check("#CHATFIX submit ack is honest that a typed location is approximate",
+      "Khanapara, Dispur as the approximate location" in _cr_approx_ack())
+check("#CHATFIX unpunctuated typed place also tries the bare area name",
+      "Khanapara" in _cr._landmark_queries("GS Road Khanapara flyover"))
+
+# 11) Low-confidence search hands over the candidate categories' real subtype
+#     lists (live: the model otherwise browsed category by category, 2-4 rounds).
+async def _cr_lowconf_lists():
+    s = _cr.TextChatSession(_CrWS())
+    return await s._dispatch_tool("search_incident_type", {"description": "a truck overturned"})
+_cr_ll = _cr_aio.run(_cr_lowconf_lists())
+check("#CHATFIX low-confidence search includes real subtype lists for its candidate categories",
+      _cr_ll.get("recorded") is False and _cr_ll.get("subtypes_by_category")
+      and all(_cr_ll["subtypes_by_category"][c] == _cr.classifier.get_subtypes_for(c) for c in _cr_ll["subtypes_by_category"])
+      and len(_cr_ll["subtypes_by_category"]) <= 2)
+# 12) A type already put on the form by the transcript backstop is surfaced on a
+#     low-confidence search so the model can replace a wrong one (live: Hinglish
+#     "bahut blood aa raha hai" -> "Diabetic Hypoglycaemic Episode" stayed).
+async def _cr_cur_type():
+    s = _cr.TextChatSession(_CrWS())
+    s.state.sub_type, s.state.category = "Diabetic Hypoglycaemic Episode", "Breakdown & Cargo"
+    return await s._dispatch_tool("search_incident_type", {"description": "a truck overturned"})
+_cr_ct = _cr_aio.run(_cr_cur_type())
+check("#CHATFIX low-confidence search reports the type already on the form so a wrong one can be replaced",
+      _cr_ct.get("recorded") is False and _cr_ct.get("currently_recorded_type") == "Diabetic Hypoglycaemic Episode")
+# ═════ end CHAT RELIABILITY + LATENCY ═════
+
+# ── #CLS symptom words never decide incident TYPE (blood/bleeding, 2026-12-12) ──
+_cb = classifier.classify({"description": "bahut blood aa raha hai"})
+check("#CLS 'bahut blood aa raha hai' is NOT classified as a diabetic episode (symptom, not type)",
+      _cb.record is None or "Diabetic" not in _cb.record.get("subType", ""))
+_cd = classifier.classify({"description": "diabetic driver lost consciousness from low sugar"})
+check("#CLS Diabetic Hypoglycaemic Episode still findable by its own words",
+      _cd.record is not None and _cd.record.get("subType") == "Diabetic Hypoglycaemic Episode")
+
+# ── Voice latency (2026-12): Novita keep-alive reuse + speculative round 0 ─────
+# Network-free. Live before/after numbers: transport-sahayak-bench/voice/.
+import asyncio as _lat_asyncio
+import time as _lat_time
+import httpx as _lat_httpx
+from severity_engine import llm_reasoning as _LAT_LR
+from severity_engine import dispatcher_hindi as _LAT_DH
+from severity_engine import llm_types as _LAT_T
+
+class _LatStreamClient:
+    """Fake httpx client whose SSE body continues after `data: [DONE]`; records
+    how much of the body was consumed (a fully-read body is what lets httpcore
+    return the keep-alive connection to the pool)."""
+    def __init__(self, lines, tail, tail_sleep=0.0):
+        self.lines, self.tail, self.tail_sleep, self.consumed_tail = lines, tail, tail_sleep, 0
+    def stream(self, method, url, headers=None, json=None):
+        outer = self
+        class _Resp:
+            status_code = 200
+            async def aiter_lines(self):
+                for l in outer.lines:
+                    yield l
+                for l in outer.tail:
+                    if outer.tail_sleep:
+                        await _lat_asyncio.sleep(outer.tail_sleep)
+                    outer.consumed_tail += 1
+                    yield l
+        class _Ctx:
+            async def __aenter__(self): return _Resp()
+            async def __aexit__(self, *a): return False
+        return _Ctx()
+
+def _lat_sse(delta):
+    import json as _j
+    return "data: " + _j.dumps({"choices": [{"delta": delta}]})
+
+async def _lat_drain_reads_tail():
+    _os.environ["NOVITA_API_KEY"] = "test-key"
+    try:
+        c = _LatStreamClient([_lat_sse({"content": "ठीक है।"}), "data: [DONE]"], ["", ""])
+        res = await _LAT_LR.llm_generate([{"role": "user", "content": "x"}], [], client=c)
+        return res.text == "ठीक है।" and c.consumed_tail == 2
+    finally:
+        _os.environ.pop("NOVITA_API_KEY", None)
+check("#LATENCY llm_generate reads the HTTP body to EOF after [DONE] (connection can be reused)",
+      _lat_asyncio.run(_lat_drain_reads_tail()))
+
+async def _lat_drain_is_bounded():
+    _os.environ["NOVITA_API_KEY"] = "test-key"
+    try:
+        c = _LatStreamClient([_lat_sse({"content": "जी।"}), "data: [DONE]"], [""], tail_sleep=30.0)
+        t = _lat_time.monotonic()
+        res = await _LAT_LR.llm_generate([{"role": "user", "content": "x"}], [], client=c)
+        return res.text == "जी।" and _lat_time.monotonic() - t < _LAT_LR._DRAIN_AFTER_DONE_S + 0.5
+    finally:
+        _os.environ.pop("NOVITA_API_KEY", None)
+check("#LATENCY a server holding the stream open after [DONE] costs at most the bounded drain, result intact",
+      _lat_asyncio.run(_lat_drain_is_bounded()))
+
+async def _lat_client_keepalive():
+    c = _LAT_LR.voice_http_client(7.0)
+    try:
+        pool = c._transport._pool
+        return pool._keepalive_expiry >= 60 and c.timeout.read == 7.0
+    finally:
+        await c.aclose()
+check("#LATENCY voice Novita client keeps idle connections far beyond httpx's 5 s default (a turn is longer than 5 s)",
+      _lat_asyncio.run(_lat_client_keepalive()))
+
+class _LatFakeSTT:
+    """Scripted SaarasStream: (delay_s, event) pairs, then silence (None)."""
+    def __init__(self, script):
+        self.script = list(script)
+    async def get_event(self, timeout):
+        if self.script:
+            delay, ev = self.script.pop(0)
+            await _lat_asyncio.sleep(delay)
+            return ev
+        await _lat_asyncio.sleep(timeout)
+        return None
+    def drain_events(self):
+        pass
+
+class _LatLLM:
+    def __init__(self, results, delay=0.0):
+        self.results, self.delay, self.calls = list(results), delay, []
+    async def __call__(self, messages, tools, **kw):
+        self.calls.append(messages)
+        await _lat_asyncio.sleep(self.delay)
+        r = self.results.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+def _lat_session():
+    s = _fresh_hindi_session()
+    s._llm_http = object()          # prefetch requires the per-session client (never used by the fake)
+    s._opening_line_pending = False
+    s._history = [_LAT_T.Content(role="user", parts=[_LAT_T.Part(text="(call connected)")]),
+                  _LAT_T.Content(role="model", parts=[_LAT_T.Part(text="कहिए, मैं आपकी किस तरह मदद कर सकता हूँ?")])]
+    return s
+
+def _lat_last_user(messages):
+    return [m for m in messages if m["role"] == "user"][-1]["content"]
+
+async def _lat_prefetch_used_once():
+    s = _lat_session()
+    s._stt = _LatFakeSTT([(0.0, {"kind": "speech_start"}), (0.0, {"kind": "speech_end"}),
+                          (0.0, {"kind": "transcript", "text": "मेरी कार ट्रक से टकरा गई"})])
+    fake = _LatLLM([_llm_result("ओह... समझ गया।")], delay=0.2)
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = fake
+    try:
+        text = await s._collect_user_utterance()
+        started_during_grace = len(fake.calls) == 1     # sent before the grace window closed
+        reply = await s._reason(text)
+    finally:
+        _LAT_DH.llm_generate = orig
+    return (text == "मेरी कार ट्रक से टकरा गई" and started_during_grace and len(fake.calls) == 1
+            and _lat_last_user(fake.calls[0]) == text and reply == "ओह... समझ गया।"
+            and "llm_prefetch_head" in s._turn_stats and s._llm_prefetch is None)
+check("#LATENCY speculative round 0 is sent at the final transcript (during the grace window) and used once, not re-sent",
+      _lat_asyncio.run(_lat_prefetch_used_once()))
+
+async def _lat_prefetch_restarts_when_caller_continues():
+    s = _lat_session()
+    s._stt = _LatFakeSTT([(0.0, {"kind": "speech_start"}), (0.0, {"kind": "speech_end"}),
+                          (0.0, {"kind": "transcript", "text": "दो गाड़ियाँ थीं"}),
+                          (0.1, {"kind": "speech_start"}), (0.0, {"kind": "speech_end"}),
+                          (0.0, {"kind": "transcript", "text": "मेरी बाइक और एक ऑटो"})])
+    fake = _LatLLM([], delay=0.5)
+    async def _by_text(messages, tools, **kw):
+        fake.calls.append(messages)
+        await _lat_asyncio.sleep(fake.delay)
+        return _llm_result("STALE" if _lat_last_user(messages) == "दो गाड़ियाँ थीं" else "जी, समझ गया।")
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = _by_text
+    try:
+        text = await s._collect_user_utterance()
+        first = s._llm_prefetch
+        reply = await s._reason(text)
+    finally:
+        _LAT_DH.llm_generate = orig
+    return (text == "दो गाड़ियाँ थीं मेरी बाइक और एक ऑटो" and len(fake.calls) == 2
+            and _lat_last_user(fake.calls[0]) == "दो गाड़ियाँ थीं"            # speculative, then cancelled
+            and _lat_last_user(fake.calls[1]) == text and first is not None
+            and reply == "जी, समझ गया।")                                     # never the stale reply
+check("#LATENCY caller keeps talking after a pause -> stale speculative request cancelled, full utterance reasoned",
+      _lat_asyncio.run(_lat_prefetch_restarts_when_caller_continues()))
+
+async def _lat_prefetch_mismatch_not_used():
+    s = _lat_session()
+    sent = []
+    async def _by_text(messages, tools, **kw):
+        sent.append(_lat_last_user(messages))
+        await _lat_asyncio.sleep(0.05)
+        return _llm_result("WRONG" if _lat_last_user(messages) == "कुछ और" else "ठीक है।")
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = _by_text
+    try:
+        s._start_llm_prefetch("कुछ और")
+        task = s._llm_prefetch[1]
+        await _lat_asyncio.sleep(0.01)            # speculative request is in flight
+        reply = await s._reason("दो लोग घायल हैं")
+        await _lat_asyncio.sleep(0)
+    finally:
+        _LAT_DH.llm_generate = orig
+    return (reply == "ठीक है।" and sent == ["कुछ और", "दो लोग घायल हैं"]
+            and task.cancelled() and s._llm_prefetch is None)
+check("#LATENCY a speculative request that is not byte-identical to the real round is discarded, never used",
+      _lat_asyncio.run(_lat_prefetch_mismatch_not_used()))
+
+async def _lat_prefetch_failure_retries():
+    s = _lat_session()
+    fake = _LatLLM([_LAT_LR.LLMReasoningError("HTTP 500"), _llm_result("जी।")])
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = fake
+    try:
+        s._start_llm_prefetch("हाँ")
+        reply = await s._reason("हाँ")
+    finally:
+        _LAT_DH.llm_generate = orig
+    return reply == "जी।" and len(fake.calls) == 2 and s._turn_backend == "novita"
+check("#LATENCY a failed speculative request falls through to the normal retry (same attempts/fallback chain)",
+      _lat_asyncio.run(_lat_prefetch_failure_retries()))
+
+async def _lat_no_prefetch_while_speaking_or_opening():
+    s = _lat_session()
+    calls = []
+    async def _never(*a, **k):
+        calls.append(1)
+        return _llm_result("x")
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = _never
+    try:
+        # transcript arrives while the caller is still speaking -> no speculative send
+        s._stt = _LatFakeSTT([(0.0, {"kind": "speech_start"}),
+                              (0.0, {"kind": "transcript", "text": "हेलो"}),
+                              (0.0, {"kind": "speech_end"}),
+                              (0.0, {"kind": "transcript", "text": "यहाँ एक्सीडेंट हुआ है"})])
+        await s._collect_user_utterance()
+        mid = len(calls)
+        s._cancel_llm_prefetch()
+        s._opening_line_pending = True
+        s._start_llm_prefetch("x")
+        opening = s._llm_prefetch is None
+        s._opening_line_pending = False
+        s._llm_http = None
+        s._start_llm_prefetch("x")
+        no_client = s._llm_http is None and s._llm_prefetch is None
+        await _lat_asyncio.sleep(0)
+    finally:
+        _LAT_DH.llm_generate = orig
+    return mid == 1 and opening and no_client
+check("#LATENCY no speculative request mid-speech, on the scripted opening turn, or without the session client",
+      _lat_asyncio.run(_lat_no_prefetch_while_speaking_or_opening()))
+
+def _lat_ready_session(cls):
+    s = cls.__new__(cls)
+    cls.__init__(s, _FakeWS())
+    s._accident_mode = True
+    s.state.sub_type = "Car vs. Car Collision"
+    s.state.category = "Vehicle Collisions"
+    s.state.description = "Car collided with another car"
+    s.state.vehicles_involved = 2
+    s.state.casualties = 0
+    s.state.location = {"lat": 26.140, "lng": 91.800, "label": "Guwahati"}
+    s._opening_line_pending = False
+    return s
+
+async def _lat_submit_ack(cls):
+    s = _lat_ready_session(cls)
+    fake = _FakeLLM([_llm_result("", [("submit_incident", {})]), _llm_result("MODEL ACK")])
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = fake
+    try:
+        reply = await s._reason("हाँ, भेज दीजिए")
+    finally:
+        _LAT_DH.llm_generate = orig
+    last = s._history[-1]
+    return s, fake.calls, reply, last.role == "model" and last.parts[0].text == reply
+
+_s, _n, _r, _h = _lat_asyncio.run(_lat_submit_ack(HindiDispatcherSession))
+check("#LATENCY Hindi: successful submit_incident -> fixed honest ack composed in code, one reasoning round, mirrored in history",
+      _s.state.submitted and _n == 1 and _r == _LAT_DH._HINDI_SUBMIT_ACK and _h
+      and "दर्ज" in _r and not any(w in _r for w in ("भेज दी गई", "रास्ते में", "मिनट")))
+from severity_engine import dispatcher_english as _LAT_EN
+_s, _n, _r, _h = _lat_asyncio.run(_lat_submit_ack(_LAT_EN.EnglishDispatcherSession))
+check("#LATENCY English: post-submit ack is the English next_step script (registered / stay on the line, no dispatch or ETA claim)",
+      _s.state.submitted and _n == 1 and _r == _LAT_EN._EN_SUBMIT_ACK and _h
+      and "registered" in _r and not any(w in _r.lower() for w in ("dispatched", "on the way", "minutes", "goodbye")))
+from severity_engine import dispatcher_assamese as _LAT_AS
+_s, _n, _r, _h = _lat_asyncio.run(_lat_submit_ack(_LAT_AS.AssameseDispatcherSession))
+check("#LATENCY Assamese keeps the model-written post-submit ack (behaviour unchanged: second round runs)",
+      _s.state.submitted and _n == 2 and _r == "MODEL ACK")
+
+async def _lat_failed_submit_not_acked():
+    s = _lat_ready_session(HindiDispatcherSession)
+    s.state.location = None          # submit is hard-gated -> fails
+    fake = _FakeLLM([_llm_result("", [("submit_incident", {})]), _llm_result("लोकेशन बताइए")])
+    orig = _LAT_DH.llm_generate
+    _LAT_DH.llm_generate = fake
+    try:
+        reply = await s._reason("हाँ")
+    finally:
+        _LAT_DH.llm_generate = orig
+    return not s.state.submitted and fake.calls == 2 and reply == "लोकेशन बताइए"
+check("#LATENCY a REJECTED submit_incident never gets the 'registered' ack (model's normal second round handles it)",
+      _lat_asyncio.run(_lat_failed_submit_not_acked()))
+
+def _lat_token_caps():
+    s = _lat_ready_session(HindiDispatcherSession)
+    s._history = [_LAT_T.Content(role="user", parts=[_LAT_T.Part(text="नज़दीकी अस्पताल?")])]
+    normal = s._round_max_tokens(False)
+    s._history.append(_LAT_T.Content(role="user", parts=[_LAT_T.Part(function_response=_LAT_T.FunctionResponse(
+        id="c1", name="find_nearest_facility", response={"ok": True}))]))
+    helpline = s._round_max_tokens(False)
+    s._history[-1] = _LAT_T.Content(role="user", parts=[_LAT_T.Part(function_response=_LAT_T.FunctionResponse(
+        id="c1", name="update_form_field", response={"ok": True}))])
+    accident = s._round_max_tokens(False)
+    return (normal == _LAT_DH._MAX_OUTPUT_TOKENS and accident == _LAT_DH._MAX_OUTPUT_TOKENS
+            and helpline >= 300 and s._round_max_tokens(True) == _LAT_DH._BRIEFING_MAX_OUTPUT_TOKENS)
+check("#LATENCY reply after a helpline tool gets room for a full Hindi answer (was cut mid-word at 160); other turns keep the tight cap",
+      _lat_token_caps())
+
+_N = _LAT_DH._normalize_update_form_args
+check("#LATENCY update_form_field arg drift {'casualties': '2'} -> field=casualties, number_value=2 (was a TypeError + up to 4 rounds)",
+      _N({"casualties": "2"}) == {"field": "casualties", "number_value": 2}
+      and _N({"vehiclesInvolved": 3}) == {"field": "vehiclesInvolved", "number_value": 3}
+      and _N({"description": "Car hit a truck"}) == {"field": "description", "text_value": "Car hit a truck"})
+check("#LATENCY arg drift is only mapped when unambiguous (well-formed / non-numeric / two keys / unknown keys untouched)",
+      _N({"field": "casualties", "number_value": 2}) == {"field": "casualties", "number_value": 2}
+      and _N({"casualties": "many"}) == {"casualties": "many"}
+      and _N({"casualties": "2", "vehiclesInvolved": "2"}) == {"casualties": "2", "vehiclesInvolved": "2"}
+      and _N({"casualties": "2", "foo": 1}) == {"casualties": "2", "foo": 1}
+      and _N({"casualties": -1}) == {"casualties": -1} and _N({"casualties": True}) == {"casualties": True}
+      and _N({"number_value": 2, "vehiclesInvolved": "2"}) == {"field": "vehiclesInvolved", "number_value": 2}
+      and _N({"number_value": 3, "vehiclesInvolved": "2"}) == {"number_value": 3, "vehiclesInvolved": "2"})
+
+async def _lat_drift_recorded():
+    s = _lat_ready_session(HindiDispatcherSession)
+    s.state.casualties = None
+    res = await s._dispatch_tool("update_form_field", {"casualties": "2"})
+    return res.get("ok") is True and s.state.casualties == 2
+check("#LATENCY drifted update_form_field call is actually recorded in the form (no failed tool round)",
+      _lat_asyncio.run(_lat_drift_recorded()))
+# ── end voice latency section ──────────────────────────────────────────────────
+
 print("\nALL TESTS PASSED")

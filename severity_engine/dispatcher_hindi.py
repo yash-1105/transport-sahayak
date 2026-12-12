@@ -79,6 +79,7 @@ from .llm_reasoning import (
     history_to_openai_messages,
     llm_generate,
     tools_to_openai,
+    voice_http_client,
 )
 
 logger = logging.getLogger("dispatcher_hindi")
@@ -119,6 +120,20 @@ _MAX_OUTPUT_TOKENS = int(os.environ.get("HINDI_MAX_OUTPUT_TOKENS", "160"))  # ti
 # tokenizes less efficiently than Latin text, so this path is if anything more
 # exposed to the same risk. A higher ceiling only ever prevents truncation,
 # it can't cause a regression, so there's no downside to the margin.
+# The reply round right AFTER a helpline tool (find_nearest_facility /
+# answer_info_question / lodge_complaint) must carry a name, a phone number
+# spelled digit-by-digit, an estimate and a caution -- measured live 2026-12:
+# 3 of 4 Hindi facility answers were cut off mid-word at the 160 cap above
+# ("...शून्य शून"), because Devanagari spends ~3x the tokens of English. A
+# ceiling only matters when the model actually writes that much, so ordinary
+# accident turns are unaffected.
+_HELPLINE_REPLY_MAX_OUTPUT_TOKENS = int(os.environ.get("VOICE_HELPLINE_MAX_OUTPUT_TOKENS", "400"))
+_HELPLINE_TOOL_NAMES = frozenset({"find_nearest_facility", "answer_info_question", "lodge_complaint"})
+# Post-submit acknowledgment composed in code (see _L_SUBMIT_ACK): skips the
+# reasoning round whose ONLY job was to say the fixed next_step script of
+# _tool_submit_incident. VOICE_SUBMIT_ACK_FASTPATH=false restores the model-
+# written acknowledgment.
+_SUBMIT_ACK_FASTPATH = os.environ.get("VOICE_SUBMIT_ACK_FASTPATH", "true").strip().lower() not in ("0", "false", "no")
 _BRIEFING_MAX_OUTPUT_TOKENS = 700  # 1200->700: a live call's briefing ran 56s of audio; the instruction now demands ONE short clause per service (see build_briefing_instruction), so concise content finishes well under this -- the ceiling is only a truncation guard, never the target
 
 # After Saaras finalizes an utterance, wait this long for the caller to keep
@@ -131,6 +146,13 @@ _UTTERANCE_GRACE_S = float(os.environ.get("HINDI_UTTERANCE_GRACE_S", "0.35"))  #
 # END_SPEECH arrives before its segment's transcript; never close the turn
 # while a transcript is still owed, but don't wait forever if none comes.
 _PENDING_TRANSCRIPT_MAX_S = 2.5
+# Speculative round 0: send the first reasoning request the moment Saaras
+# finalizes a segment, overlapping the grace window above (see
+# _start_llm_prefetch). Measured live 2026-12 (transport-sahayak-bench/voice):
+# removes the grace window from the critical path without shortening it, i.e.
+# with no extra risk of cutting a caller off. VOICE_LLM_PREFETCH=false restores
+# the strictly sequential behaviour.
+_LLM_PREFETCH = os.environ.get("VOICE_LLM_PREFETCH", "true").strip().lower() not in ("0", "false", "no")
 _SILENCE_REPROMPT_S = 45.0
 _MAX_REPROMPTS = 2
 
@@ -350,6 +372,16 @@ _OPENING_FALLBACK_QUESTION = "कहिए, मैं आपकी किस त
 # it does not simply repeat the submit ack's "सेवाएँ देखी जा रही हैं".
 _HINDI_HOLD_LINE = "बस एक पल रुकिए... मैं आपके लिए ज़रूरी जानकारी तैयार कर रहा हूँ।"
 
+# The acknowledgment spoken right after submit_incident succeeds. It is exactly
+# what _tool_submit_incident's next_step scripts ("registered", "checking which
+# services are responding", "stay on the line", no goodbye) -- the wording the
+# model itself produced in live runs, fixed so it can never drift into
+# "dispatched / on the way" (Hard Rules 2/5). Masculine grammar (shubh).
+_HINDI_SUBMIT_ACK = (
+    "आपकी रिपोर्ट दर्ज हो गई है, और मैं अभी देख रहा हूँ कि कौन-कौन सी सेवाएँ "
+    "जवाब दे रही हैं — कृपया एक पल लाइन पर बने रहिए।"
+)
+
 # An explicit ambulance mention from the CALLER on a road-accident first-response
 # helpline signals real medical urgency, so it is treated as critical -- the
 # fast-track then fires (stop asking routine secondary questions and submit as
@@ -359,6 +391,56 @@ _HINDI_HOLD_LINE = "बस एक पल रुकिए... मैं आपक�
 # Latin word (Saaras sometimes emits it). Hindi-scoped by design; the shared
 # _is_critical (English) is untouched.
 _AMBULANCE_REQUEST_RE = re.compile(r"(?:बुलेंस|ambulance)", re.IGNORECASE)
+
+
+# update_form_field argument drift (observed live 2026-12 with glm-5.3-flash, in
+# both languages): the model sometimes sends the field NAME as the argument key
+# -- {"casualties": "2"}, {"vehiclesInvolved": "2"} -- instead of {"field":
+# "casualties", "number_value": 2}. The handler then raised a TypeError, the
+# caller's answer was NOT recorded, and the turn burned up to 4 reasoning rounds
+# before ending in the "technical problem" apology (measured: 5-7 s turns).
+# Mapped ONLY when unambiguous: no "field" key, exactly one recognised field-name
+# key, a non-negative integer (or non-empty description text), and no other
+# unknown keys. Anything else is passed through unchanged (and fails as before).
+_UPDATE_FIELD_KEY_ALIASES = {
+    "casualties": "casualties",
+    "vehiclesInvolved": "vehiclesInvolved",
+    "vehicles_involved": "vehiclesInvolved",
+    "description": "description",
+}
+_UPDATE_FIELD_PARAMS = frozenset({"sub_type", "category", "flag_name", "flag_active", "number_value", "text_value"})
+
+
+def _normalize_update_form_args(args: dict) -> dict:
+    if "field" in args:
+        return args
+    keys = [k for k in args if k in _UPDATE_FIELD_KEY_ALIASES]
+    if len(keys) != 1:
+        return args
+    key = keys[0]
+    rest = {k: v for k, v in args.items() if k != key}
+    if set(rest) - _UPDATE_FIELD_PARAMS:
+        return args
+    field, value = _UPDATE_FIELD_KEY_ALIASES[key], args[key]
+    if field == "description":
+        if isinstance(value, str) and value.strip() and "text_value" not in rest:
+            return {**rest, "field": "description", "text_value": value}
+        return args
+    if isinstance(value, bool):
+        return args
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return args
+    if number < 0:
+        return args
+    if "number_value" in rest:
+        # Also observed: {"number_value": 2, "vehiclesInvolved": "2"} -- fine
+        # only when both carry the same number; a disagreement stays an error.
+        existing = rest["number_value"]
+        if isinstance(existing, bool) or str(existing).strip() != str(number):
+            return args
+    return {**rest, "field": field, "number_value": number}
 
 
 def _hindi_system_prompt() -> str:
@@ -462,6 +544,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
     _L_OPENING_LINE = _HINDI_OPENING_LINE
     _L_OPENING_FALLBACK_QUESTION = _OPENING_FALLBACK_QUESTION
     _L_HOLD_LINE = _HINDI_HOLD_LINE
+    _L_SUBMIT_ACK: Optional[str] = _HINDI_SUBMIT_ACK  # None -> model-written ack (second round)
     _L_CANONICAL_QUESTIONS = _CANONICAL_QUESTIONS
     _L_FAST_ACK_NEUTRAL = _FAST_ACK_NEUTRAL
     _L_FAST_ACK_CRITICAL = _FAST_ACK_CRITICAL
@@ -583,6 +666,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         self._turn_index = 0                        # per-turn [latency] line index
         self._call_turns: list = []                 # compact per-turn records -> one end-of-call summary line
         self._fp_skip: Optional[str] = None         # why the fast path bailed this turn (rides the summary line)
+        self._llm_prefetch = None                   # (messages, task, started_at) speculative round 0, see _start_llm_prefetch
 
     def _is_critical(self) -> bool:
         # Hindi-scoped: an explicit ambulance request from the caller counts as
@@ -756,6 +840,8 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         if name in self._ACCIDENT_TOOLS:
             self._accident_mode = True
             await self._mark_intent("accident")
+        if name == "update_form_field":
+            args = _normalize_update_form_args(dict(args or {}))
         helpline_result = await self._maybe_dispatch_helpline_tool(name, dict(args or {}))
         if helpline_result is not None:
             await self._mark_intent("information")
@@ -817,7 +903,9 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # connection across every turn so a turn doesn't pay TLS+connect setup
         # each time. The httpx timeout exceeds the LONGEST per-call wait_for
         # (the briefing's) so the dispatcher-level caps stay the binding bound.
-        self._llm_http = httpx.AsyncClient(timeout=max(_LLM_TIMEOUT_S, _BRIEFING_TIMEOUT_S) + 1.0)
+        # voice_http_client keeps idle connections for VOICE_LLM_KEEPALIVE_S
+        # (httpx's 5 s default expired the connection between every turn).
+        self._llm_http = voice_http_client(max(_LLM_TIMEOUT_S, _BRIEFING_TIMEOUT_S) + 1.0)
         try:
             # Resolve GPS upfront (needed to build the first turn's instruction);
             # the pump is already running so the browser's location_result can
@@ -867,6 +955,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             if self.state.submitted and not self._ended.is_set():
                 await self._deliver_dispatch_briefing()
         finally:
+            self._cancel_llm_prefetch()
             for task in (pump_task, stt_feed_task, keepalive_task):
                 task.cancel()
                 try:
@@ -963,6 +1052,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
 
         while True:
             if self._ended.is_set():
+                self._cancel_llm_prefetch()
                 return None
             event = await self._stt.get_event(timeout=_UTTERANCE_GRACE_S)
             now = time.monotonic()
@@ -984,6 +1074,9 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             kind = event.get("kind")
             if kind == "speech_start":
                 speech_active = True
+                # The caller kept talking: whatever was speculatively sent to
+                # the reasoning model for the shorter text is now stale.
+                self._cancel_llm_prefetch()
             elif kind == "speech_end":
                 speech_active = False
                 pending_transcript_since = now
@@ -993,10 +1086,23 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                 parts.append(event["text"])
                 pending_transcript_since = None
                 waiting_since = now
+                # Speculative round 0 (latency): the grace window below only
+                # waits to see whether the caller continues -- it never changes
+                # what is sent to the model if they don't. So start the first
+                # reasoning request NOW, overlapping the grace window; it is
+                # used only if the turn closes with exactly this text (see
+                # _take_llm_prefetch), otherwise cancelled. Round 0 has no side
+                # effects (tools run only after it returns), and this never
+                # reads self._stt (single-reader barge-in rule untouched).
+                if not speech_active:
+                    self._start_llm_prefetch(" ".join(parts))
+                else:
+                    self._cancel_llm_prefetch()
             elif kind == "failed":
                 # Saaras exhausted its automatic reconnects — tell the caller
                 # in Hindi and keep listening (SaarasStream will retry again
                 # on the next audio chunk).
+                self._cancel_llm_prefetch()
                 await self._speak_or_fallback(self._L_STT_FAILURE_LINE)
                 await self._safe_send_json({"type": "turn_complete"})
                 await self._enter_listening()
@@ -1253,6 +1359,21 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                 ))
             self._history.append(types.Content(role="user", parts=response_parts))
 
+            # Post-submit acknowledgment in code: once submit_incident has really
+            # succeeded (state.submitted) the model's next round only ever voices
+            # the fixed next_step script -- measured live 2026-12 at 0.9-2.4 s of
+            # pure dead air on the most important turn of the call. Guards: the
+            # round ran nothing but accident-form tools + submit, none failed.
+            fc_names = {fc.name for fc in function_calls}
+            if (_SUBMIT_ACK_FASTPATH and self._L_SUBMIT_ACK and "submit_incident" in fc_names
+                    and self.state.submitted and not tool_failed
+                    and not (fc_names - _FAST_PATH_TOOLS - {"submit_incident"})):
+                self._history.append(
+                    types.Content(role="model", parts=[types.Part(text=self._L_SUBMIT_ACK)])
+                )
+                self._turn_stats["submit_ack"] = 0.0  # visible in [latency] logs
+                return self._L_SUBMIT_ACK
+
             # Fast path (see _CANONICAL_QUESTIONS) -- UNCHANGED and backend-agnostic:
             # a question-free ack alongside only search/update tools becomes "ack +
             # code-appended canonical next_question", skipping a whole reply round.
@@ -1298,14 +1419,26 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         briefing = config is self._briefing_config
         system_prompt = (self._briefing_config if briefing else self._gen_config).system_instruction
         messages = history_to_openai_messages(self._history, system_prompt)
-        max_tokens = _BRIEFING_MAX_OUTPUT_TOKENS if briefing else _MAX_OUTPUT_TOKENS
+        max_tokens = self._round_max_tokens(briefing)
+        # A speculative request started during the grace window is used ONLY if
+        # it is byte-for-byte this round's request (same history, same text,
+        # same system prompt); anything else is cancelled and this round runs
+        # exactly as before.
+        prefetch = None if briefing else self._take_llm_prefetch(messages)
         t0 = time.monotonic()
         for attempt in range(_LLM_ATTEMPTS):
             try:
-                result = await asyncio.wait_for(
-                    llm_generate(messages, self._openai_tools, task=self._llm_task,
-                                 max_tokens=max_tokens, client=self._llm_http),
-                    timeout=_BRIEFING_TIMEOUT_S if briefing else _LLM_TIMEOUT_S)
+                if attempt == 0 and prefetch is not None:
+                    task, started = prefetch
+                    # Same per-attempt cap, counted from when it was really sent.
+                    remaining = max(0.05, _LLM_TIMEOUT_S - (time.monotonic() - started))
+                    result = await asyncio.wait_for(task, timeout=remaining)
+                    self._mark("llm_prefetch_head", t0 - started)  # reasoning time hidden under the grace window
+                else:
+                    result = await asyncio.wait_for(
+                        llm_generate(messages, self._openai_tools, task=self._llm_task,
+                                     max_tokens=max_tokens, client=self._llm_http),
+                        timeout=_BRIEFING_TIMEOUT_S if briefing else _LLM_TIMEOUT_S)
                 self._mark("llm", time.monotonic() - t0)
                 self._turn_backend = "novita"
                 return self._normalize_llm_result(result)
@@ -1337,6 +1470,58 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             self._mark("llm_fb", time.monotonic() - t1)
             logger.warning("Fallback reasoning model failed too (%s)", (str(e) or type(e).__name__)[:140])
             return None
+
+    def _round_max_tokens(self, briefing: bool) -> int:
+        """Output ceiling for this round: briefing > reply-after-helpline-tool >
+        ordinary turn (see _HELPLINE_REPLY_MAX_OUTPUT_TOKENS)."""
+        if briefing:
+            return _BRIEFING_MAX_OUTPUT_TOKENS
+        last = self._history[-1] if self._history else None
+        if last is not None and getattr(last, "role", None) == "user":
+            for p in (getattr(last, "parts", None) or []):
+                fr = getattr(p, "function_response", None)
+                if fr is not None and getattr(fr, "name", None) in _HELPLINE_TOOL_NAMES:
+                    return max(_MAX_OUTPUT_TOKENS, _HELPLINE_REPLY_MAX_OUTPUT_TOKENS)
+        return _MAX_OUTPUT_TOKENS
+
+    # ── Speculative round 0 (overlaps the post-transcript grace window) ──────
+    def _start_llm_prefetch(self, user_text: str) -> None:
+        """Send round 0 of the NEXT turn now, exactly as _reason would send it
+        for `user_text` (same history + user message, same system prompt, tools,
+        model, token cap, client). The result is only a speculative read: no
+        tool runs and history is not touched until _reason consumes it."""
+        self._cancel_llm_prefetch()
+        if not _LLM_PREFETCH or getattr(self, "_llm_http", None) is None or not user_text:
+            return
+        if self._opening_line_pending or self.state.submitted:
+            return
+        history = self._history + [types.Content(role="user", parts=[types.Part(text=user_text)])]
+        messages = history_to_openai_messages(history, self._gen_config.system_instruction)
+        task = asyncio.create_task(llm_generate(
+            messages, self._openai_tools, task=self._llm_task,
+            max_tokens=_MAX_OUTPUT_TOKENS, client=self._llm_http))
+        # A discarded speculative call must never log "exception never retrieved".
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        self._llm_prefetch = (messages, task, time.monotonic())
+
+    def _cancel_llm_prefetch(self) -> None:
+        pf = getattr(self, "_llm_prefetch", None)
+        self._llm_prefetch = None
+        if pf is not None and not pf[1].done():
+            pf[1].cancel()
+
+    def _take_llm_prefetch(self, messages: list):
+        """(task, started_at) if the pending speculative request is exactly
+        `messages`, else None (and the stale request is cancelled)."""
+        pf = getattr(self, "_llm_prefetch", None)
+        self._llm_prefetch = None
+        if pf is None:
+            return None
+        if pf[0] == messages:
+            return pf[1], pf[2]
+        if not pf[1].done():
+            pf[1].cancel()
+        return None
 
     def _normalize_llm_result(self, result):
         if result.reasoning_tokens:  # reasoning_effort:none is expected to yield 0 -- warn loudly if not

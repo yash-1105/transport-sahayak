@@ -7,8 +7,12 @@ Run inside the backend container (Sarvam key, websockets, EXOTEL_WS_TOKEN):
 
 * chat   — typed conversation with the Novita-backed TextChatSession until
            the incident is submitted and the closing briefing arrives.
-* voice  — standalone STT: a synthesised Hindi line streamed as browser PCM;
-           expects a {"type":"final"} transcript (Saaras, no partials).
+* voice  — standalone STT (Novita, MiniMax asr-1.0 via Novita): synthesised
+           Hindi and English lines streamed as browser PCM; expects one
+           {"type":"final"} transcript per utterance (no partials).
+
+PROXY=https://srv1702669.hstgr.cloud runs the same checks through the public
+HTTPS/WSS ingress instead of the internal proxy.
 * exotel — Exotel AgentStream emulation: unauthenticated stream rejected; an
            authenticated stream (8 kHz PCM16 media frames, locale via
            custom_parameters) gets the spoken greeting back as media frames,
@@ -102,9 +106,9 @@ async def test_chat():
     check("/ws/chat: forged ticket rejected (error frame + close 4401)", first.get("type") == "error" and code == 4401, (first, code))
 
 
-async def test_voice():
-    pcm = await synth("मेरी गाड़ी का टायर पंक्चर हो गया है और मैं हाईवे पर फँसा हूँ", "hi-IN", "priya", 16000)
-    async with websockets.connect(f"{WSBASE}/ws/voice?locale=hi-IN&ticket={ticket('voice')}", max_size=None) as ws:
+async def _stt_once(text, locale, speaker, expect):
+    pcm = await synth(text, locale, speaker, 16000)
+    async with websockets.connect(f"{WSBASE}/ws/voice?locale={locale}&ticket={ticket('voice')}", max_size=None) as ws:
         for off in range(0, len(pcm), 640):
             await ws.send(pcm[off:off + 640])
             await asyncio.sleep(0.02)
@@ -113,16 +117,24 @@ async def test_voice():
             await ws.send(b"\x00\x00" * 320)
             await asyncio.sleep(0.02)
         await ws.send("__end__")
-        finals = []
+        finals, errors = [], []
         try:
             async for msg in ws:
                 ev = json.loads(msg)
                 if ev.get("type") == "final":
                     finals.append((round(time.time() - t_end, 2), ev["text"]))
+                elif ev.get("type") == "error":
+                    errors.append(ev.get("message"))
         except websockets.ConnectionClosed:
             pass
-    print("   finals:", finals)
-    check("/ws/voice: Saaras final transcript (hi-IN)", finals and any("टायर" in t or "पंक्चर" in t for _, t in finals), finals)
+    print(f"   {locale} finals:", finals, errors or "")
+    check(f"/ws/voice: Novita final transcript ({locale})",
+          finals and not errors and any(any(w in t.lower() for w in expect) for _, t in finals), (finals, errors))
+
+
+async def test_voice():
+    await _stt_once("मेरी गाड़ी का टायर पंक्चर हो गया है और मैं हाईवे पर फँसा हूँ", "hi-IN", "shubh", ["टायर", "पंक्चर", "tyre", "puncture"])
+    await _stt_once("A bus has overturned near the Jalukbari flyover and people are trapped inside.", "en-IN", "priya", ["overturned", "trapped"])
 
 
 async def test_exotel():

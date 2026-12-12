@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/server/auth";
-import { rateLimit } from "@/lib/server/rateLimit";
+import { rateLimit, takeToken } from "@/lib/server/rateLimit";
 
 // Mints a short-lived, single-use ticket for the browser-facing AI WebSockets
 // (/ws/voice, /ws/dispatcher, /ws/chat) — verified by severity_engine/ws_auth.py.
@@ -11,9 +11,20 @@ import { rateLimit } from "@/lib/server/rateLimit";
 const SCOPES = new Set(["voice", "dispatcher", "chat"]);
 const TTL_S = 60;
 
+// Deployment-wide budget on top of the per-IP limit: every ticket opens a paid
+// Novita/Sarvam session, so a public URL must not allow unbounded spend even
+// from many IPs. Override with WS_TICKET_GLOBAL_PER_HOUR.
+const GLOBAL_PER_HOUR = Number(process.env.WS_TICKET_GLOBAL_PER_HOUR ?? "600") || 600;
+
 export async function POST(req: Request) {
   const limited = rateLimit(req, "ws-ticket", 30, 10 * 60_000);
   if (limited) return limited;
+  if (!takeToken("ws-ticket:global", GLOBAL_PER_HOUR, 60 * 60_000)) {
+    return NextResponse.json(
+      { error: "Voice and chat are at capacity right now — please try again later." },
+      { status: 429, headers: { "retry-after": "300" } },
+    );
+  }
   const secret = process.env.WS_TICKET_SECRET;
   if (!secret) return NextResponse.json({ error: "Voice services are not configured." }, { status: 503 });
 

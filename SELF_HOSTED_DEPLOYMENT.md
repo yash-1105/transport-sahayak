@@ -14,7 +14,8 @@ Gemini, Vertex, Supabase, Vercel, Railway, Anthropic or ElevenLabs dependency.
 ## 1. Architecture
 
 ```
- browser ──HTTPS (manual TLS front, §10)──▶ 127.0.0.1:8091  ts-proxy (nginx)
+ browser ──HTTPS https://srv1702669.hstgr.cloud (host nginx + Let's Encrypt, §10)
+         ──▶ 127.0.0.1:8091  ts-proxy (nginx)
                                             │  /            → ts-web:3000  (Next.js 16, standalone)
                                             │  /api/*       → ts-web       (auth, CSRF, rate limits)
                                             │  /ws/*        → ts-backend:8000 (FastAPI; ticket-authenticated)
@@ -200,6 +201,41 @@ therefore somewhat slower; English matches that earlier figure. These numbers
 came from synthetic audio sent over the Docker network. Real microphone and
 phone-network latency has **not** been measured (§12).
 
+**Latency round 2 (2026-12-12)** — benchmark harness `transport-sahayak-bench/voice/`
+(identical cached synthetic audio, real session classes, fake browser socket):
+
+| Change (all env-switchable) | Effect |
+|---|---|
+| Novita keep-alive actually reused: read the stream to EOF after `[DONE]` (`NOVITA_DRAIN_AFTER_DONE_S`) + 90 s idle keep-alive (`VOICE_LLM_KEEPALIVE_S`) | before: 108/108 LLM calls opened a new TCP+TLS connection; after: 1/29 (live) |
+| Speculative first LLM round started during the 0.35 s utterance-grace window, used only if the conversation is unchanged (`VOICE_LLM_PREFETCH`) | hides ~0.35 s per turn |
+| Fixed, honest post-submit line ("registered… checking which services are responding… stay on the line") instead of a third LLM round (`VOICE_SUBMIT_ACK_FASTPATH`; HI/EN, not AS) | submit-ack turns ~5.6 s → 3.4–4.1 s (live) |
+| Helpline/facility answers get 400 output tokens (`VOICE_HELPLINE_MAX_OUTPUT_TOKENS`) | fixes Hindi facility answers cut mid-word |
+| `update_form_field` calls without `field` but with one unambiguous key (`{"casualties":"2"}`) are mapped | fixes dropped answers / 4-round loops (13 of 305 calls) |
+
+Perceived latency (end of caller speech → first agent audio), median / p95:
+
+| Run | Hindi | English |
+|---|---|---|
+| Baseline, fully live (16 calls) | 3.55 / 7.03 s (n=31) | 3.12 / 6.08 s (n=32) |
+| After, fully live (4 calls only — see below) | 3.67 / 5.07 s (n=8) | 2.67 / 5.20 s (n=9) |
+| Baseline, live Novita + simulated Saaras/Bulbul timings (8 calls) | 3.02 / 6.05 s (n=14) | 3.23 / 5.22 s (n=15) |
+| After, same (8 calls) | 2.63 / 7.77 s (n=16) | 3.13 / 7.23 s (n=17) |
+| Single-round turns (live) | 2.58 → 2.17 s | 2.62 → 2.17 s |
+
+The after-run p95 includes two Novita primary-model timeouts (6 s → fallback),
+provider variance not caused by the changes. Medians per language are within
+noise at these sample sizes; the per-turn-type gains above are the reliable part.
+Live stage breakdown (baseline): Saaras end-of-speech ~0.60 s after the caller
+stops (+0.35 s grace), LLM 2.27 s HI / 1.75 s EN (TTFT ~1.1 s), Bulbul first chunk
+~0.22 s. Endpointing was **not** tightened: a scripted 0.8–1.2 s pause already
+splits callers' answers.
+
+**Blocked: the Sarvam account ran out of credits on 2026-12-12 (HTTP 402 "No
+credits available")** during this benchmark, so the full after-run and the
+English end-to-end check (location denied → barge-in → briefing → call end)
+could not be completed, and **the Hindi/English voicebots cannot speak or listen
+until credits are added.** Nobody has listened to the new audio yet.
+
 Fillers (`HINDI_FILLER`) are off. In the original code their pre-warm raised an
 AttributeError, so they never played in production. That bug is now fixed, but
 enabling fillers would change the call experience, so they stay off by default.
@@ -328,29 +364,71 @@ Google Places content was **not** reused.
 
 ## 9. Backup, restore, rollback
 
-```bash
-deploy/scripts/backup.sh                    # → ../transport-sahayak-backups/<UTC>/ (0700/0600)
+**Automated, encrypted, daily** (claudeuser's crontab — the only entries in it):
+
+```
+17 2 * * *  deploy/scripts/backup-daily.sh     # encrypted backup + retention
+17 3 * * 0  deploy/scripts/verify-backup.sh    # weekly restore check in scratch containers
 ```
 
-A backup contains app-db and signals-db `pg_dump -Fc` files, a Redis snapshot,
-the secrets tarball and a MANIFEST (git commit, image IDs, sha256 sums). It runs
-online, with no downtime. Copy it **off the server**, because it holds secrets
-and personal data. Schedule it from cron, for example
-`15 2 * * * /home/claudeuser/Yash/transport-sahayak/deploy/scripts/backup.sh >/dev/null 2>&1`.
+`backup-daily.sh`:
+
+1. **Disk preflight** — refuses to run unless ≥ 25 GB (`MIN_FREE_GB`) stays free
+   for the other workloads on this shared server, plus 4× the last archive
+   (plaintext staging + encrypted output is the peak).
+2. Runs `backup.sh` (online `pg_dump -Fc` of app-db and signals-db, Redis
+   snapshot, the secrets directory, MANIFEST with commit/image ids/sha256) into
+   a private 0700 staging directory.
+3. Encrypts it into **one file**, `transport-sahayak-backups/encrypted/transport-sahayak-<UTC>.tar.gpg`
+   (GnuPG symmetric AES-256 with integrity check, 0600, plus a `.sha256`), checks
+   that it decrypts, then **shreds the plaintext**.
+4. **Retention** — newest 14 archives (`KEEP`), never more than 2 GB in total
+   (`MAX_TOTAL_MB`). A full archive is currently ~64 KB.
+5. **Reporting** — `transport-sahayak-backups/backup.log`, `LAST_STATUS`
+   (`OK|FAIL <time> <reason>`) and syslog tag `transport-sahayak-backup`
+   (`journalctl -t transport-sahayak-backup`). Exits non-zero on failure.
+
+**Encryption key:** `~/.config/transport-sahayak/backup.key` (0600, created on the
+first run, deliberately **excluded** from the archives). Without it the backups
+cannot be decrypted. Store a copy off the server (e.g. a password manager) —
+read it on the server with `cat ~/.config/transport-sahayak/backup.key`, never
+paste it into chat/tickets.
+
+**Copying backups off the server** (run from your own machine; archives are
+already encrypted, so they can sit on any storage):
+
+```bash
+rsync -av --progress <ssh-user>@srv1702669.hstgr.cloud:/home/claudeuser/Yash/transport-sahayak-backups/encrypted/ ./ts-backups/
+# verify + decrypt locally:
+cd ts-backups && sha256sum -c transport-sahayak-<UTC>.tar.gpg.sha256
+gpg --batch --pinentry-mode loopback --passphrase-file backup.key -d transport-sahayak-<UTC>.tar.gpg | tar -xf -
+```
+
+**No off-server destination is configured.** Until someone copies the archives
+elsewhere (manually or with their own scheduled pull), a loss of this server
+loses the backups too.
+
+**Verify a backup** (never touches the live databases — restores into throwaway
+`postgres` containers with `--network none` and tmpfs storage, compares per-table
+row counts with live, removes the containers):
+
+```bash
+deploy/scripts/verify-backup.sh [encrypted/transport-sahayak-<UTC>.tar.gpg]
+```
 
 **Restore** (destructive to this project only; asks you to type `RESTORE`):
 
 ```bash
-deploy/scripts/restore.sh ../transport-sahayak-backups/<UTC>
+mkdir -m 700 /tmp/ts-restore && gpg --batch --pinentry-mode loopback \
+  --passphrase-file ~/.config/transport-sahayak/backup.key \
+  -d ../transport-sahayak-backups/encrypted/transport-sahayak-<UTC>.tar.gpg | tar -C /tmp/ts-restore -xf -
+deploy/scripts/restore.sh /tmp/ts-restore/<UTC>
+shred -u /tmp/ts-restore/<UTC>/* && rm -rf /tmp/ts-restore
 ```
 
 It stops web and signals-api, runs `pg_restore --clean` on both databases, then
-starts them again. To verify a backup without touching live data:
-
-```bash
-docker exec -i ts-app-db sh -c 'createdb -U transport_sahayak verify && pg_restore -U transport_sahayak -d verify --no-owner' < app-db.dump
-# compare counts, then: docker exec ts-app-db dropdb -U transport_sahayak verify
-```
+starts them again. `deploy/scripts/backup.sh` alone still produces a
+**plaintext** dump directory (for ad-hoc use) — encrypt or delete it after use.
 
 **Rollback of code:**
 
@@ -371,29 +449,84 @@ deploy/ts.sh down -v     # DELETES this project's volumes
 
 ---
 
-## 10. Public HTTPS (manual)
+## 10. Public HTTPS — `https://srv1702669.hstgr.cloud`
 
-The proxy binds `127.0.0.1:8091` only. The browser microphone, geolocation and
-Exotel all require HTTPS/WSS, so going public needs three things:
+**Public URL: https://srv1702669.hstgr.cloud** (set up 2026-12-12).
 
-1. An **authorised hostname** whose DNS points to this server.
-2. A TLS terminator in front of 8091, either the host's existing ingress (e.g.
-   an nginx site plus certbot) or a new one approved by the server owner. It
-   must:
-   - forward `Host`, and set `X-Forwarded-Proto https` and `X-Real-IP` (the
-     rate limiter keys on it);
-   - pass WebSocket upgrades for `/ws/` and `/exotel/`, with a read timeout of
-     at least 3600 s.
-3. A check that `https://<host>/api/health` and `https://<host>/exotel/health`
-   both answer.
+The hostname is this VPS's own Hostinger-assigned hostname: `hostnamectl` reports
+`srv1702669`, its public A record and the IP's reverse PTR both resolve to
+`187.127.173.101`, and no other vhost or certificate on the server used it. The
+server owner approved using it (option chosen over a 6-day IP-address
+certificate, which would have needed certbot ≥ 5.4, a firewall change and a
+port-80 block in front of the PROD default vhost; and over a new DNS record).
 
-Session cookies become `Secure` automatically once requests arrive over HTTPS.
+```
+browser ─HTTPS 443─▶ host nginx (server_name srv1702669.hstgr.cloud)
+                       /exotel/  → 404 (phone line deferred; not public)
+                       /ws/      → 127.0.0.1:8091 (Upgrade, 3600 s timeouts, no buffering)
+                       /         → 127.0.0.1:8091
+                     ─▶ ts-proxy (Docker, still bound to 127.0.0.1:8091 only)
+```
+
+| Item | Value |
+|---|---|
+| vhost (source of truth) | `deploy/host-nginx/transport-sahayak.conf` → installed as `/etc/nginx/sites-available/transport-sahayak` + `sites-enabled` symlink |
+| Scope | `server_name srv1702669.hstgr.cloud` only. The PROD `mypoc` default vhost, `mypoc-test` (ai.ishanroy.com) and `aiplatform` files are unchanged (checksums recorded before the change). No `http2` on the listen line — in nginx 1.24 it is per address:port and would change every vhost on :443. |
+| Certificate | Let's Encrypt (ECDSA), cert name `srv1702669.hstgr.cloud`, 90 days, webroot authenticator (`/var/www/transport-sahayak-acme`) so certbot never edits nginx files |
+| Renewal | the existing system `certbot.timer` (twice daily); renewal config `/etc/letsencrypt/renewal/srv1702669.hstgr.cloud.conf` with deploy hook `systemctl reload nginx`. `sudo certbot renew --dry-run --cert-name srv1702669.hstgr.cloud` succeeds. |
+| Firewall | unchanged — 80/443 were already open |
+| Headers | `Host`, `X-Forwarded-Proto: https`, `X-Forwarded-Host`, and `X-Real-IP` / `X-Forwarded-For` **overwritten** with the real peer (repeated in every location: nginx does not inherit server-level `proxy_set_header` into a location that sets its own) |
+| Real client IP | ts-proxy trusts `X-Real-IP` only from private Docker ranges (`set_real_ip_from` in `deploy/nginx/default.conf`), so per-IP rate limits are per real client |
+| Logs | `/var/log/nginx/transport-sahayak.{access,error}.log`, format `ts_noquery` (path only — WS tickets in query strings are never logged); ts-proxy logs the same way |
+| Response headers | HSTS (1 year), `Permissions-Policy: microphone=(self), geolocation=(self), camera=()`, nosniff, `X-Frame-Options: SAMEORIGIN` |
+
+Browser features: mic and geolocation need a secure context — satisfied. WebSocket
+URLs are derived from `window.location` (`src/lib/wsTicket.ts`), so the page uses
+`wss://srv1702669.hstgr.cloud/ws/...`; no `NEXT_PUBLIC_*` URL is baked into the
+bundle. Cookies get `Secure` because `X-Forwarded-Proto` is `https`; CSRF accepts
+`Origin: https://srv1702669.hstgr.cloud`.
+
+**Public-exposure guards** (credit protection): WS tickets are per-IP limited
+(30/10 min) **and** deployment-wide (`WS_TICKET_GLOBAL_PER_HOUR`, default 600);
+the backend caps concurrent AI sessions (`WS_MAX_CONCURRENT_SESSIONS`, 24 → close
+4429 "busy") and each session's wall-clock length (`WS_MAX_SESSION_S_VOICE` 660 s,
+`_DISPATCHER` 1200 s, `_CHAT` 1800 s → close 4408); standalone STT also caps one
+recording at 10 min of audio. The voice dispatcher does not auto-reconnect after
+4401/4408/4429.
+
+**Re-install / change** (back up first, validate, graceful reload only):
+
+```bash
+sudo tar -czf ~/Yash/transport-sahayak-data/ingress/etc-nginx-$(date +%s).tar.gz -C /etc nginx
+sudo install -m 0644 deploy/host-nginx/transport-sahayak.conf /etc/nginx/sites-available/transport-sahayak
+sudo ln -sfn /etc/nginx/sites-available/transport-sahayak /etc/nginx/sites-enabled/transport-sahayak
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+**Rollback** (removes only this site; the certificate can stay or be deleted):
+
+```bash
+sudo rm /etc/nginx/sites-enabled/transport-sahayak && sudo nginx -t && sudo systemctl reload nginx
+# optional: sudo certbot delete --cert-name srv1702669.hstgr.cloud
+```
+
+After either, check the other sites: `curl -sk -o /dev/null -w '%{http_code}' https://<server-ip>/`
+(PROD default), `https://ai.ishanroy.com/` (TEST), `http://127.0.0.1:8090/` (Marine). Backups of
+`/etc/nginx` taken before the change are in `../transport-sahayak-data/ingress/`.
+
+**ts-proxy config reloads:** `deploy/nginx/` is a *directory* bind mount. If that
+directory is ever re-created on the host (checkout, copy), the container keeps
+the deleted (empty) inode and `nginx -s reload` loads an empty config — this took
+the site down for ~30 s once. Check `docker exec ts-proxy ls /etc/nginx/conf.d`
+first, or use `deploy/ts.sh up -d --no-deps --force-recreate proxy`.
 
 ---
 
 ## 11. Exotel
 
-The Exotel URL, once the HTTPS hostname exists:
+**Deferred.** The public vhost returns 404 for `/exotel/` so the phone-line
+WebSocket is not exposed. To enable it later, remove that `location /exotel/`
+block (it is then proxied like `/ws/`) — an owner-approved step. The URL would be:
 
 ```
 wss://<host>/exotel/ws?token=<EXOTEL_WS_TOKEN>[&locale=hi-IN|en-IN|as-IN]
@@ -418,11 +551,12 @@ Details: `integrations/exotel/README.md`.
 
 | Suite | Command | Coverage |
 |---|---|---|
-| Python unit/regression | `python tests.py` | severity engine, classifier, dispatcher, Exotel, WS auth, Novita adapters; no network |
+| Python unit/regression (322 checks) | `python tests.py` | severity engine, classifier, dispatcher, chat, Exotel, WS auth, WS caps, Novita adapters, standalone-STT segmentation/ordering, voice latency paths; no network |
 | Type check / build / lint | `npm run typecheck && npm run build && npx eslint` | |
-| HTTP end-to-end (43 checks) | `OPERATOR_EMAIL=… OPERATOR_PASSWORD=… python3 scripts/selfhost_smoke.py` | auth, CSRF, profiles, Mitra + registry mirror, reports, routing, geocoding, Signals publish/update/dispatch, dashboard, export, WS tickets |
+| HTTP end-to-end (44 checks; `BASE=https://srv1702669.hstgr.cloud` runs it through the public ingress) | `OPERATOR_EMAIL=… OPERATOR_PASSWORD=… python3 scripts/selfhost_smoke.py` | auth, CSRF, profiles, Mitra + registry mirror, reports, routing, geocoding, Signals publish/update/dispatch, dashboard, export, WS tickets |
 | Live voice | `docker cp scripts/voice_e2e.py ts-backend:/tmp/ && docker exec ts-backend python /tmp/voice_e2e.py hi-IN` (`en-IN`, `as-IN`) | full synthetic call through Sarvam + Novita |
-| Live protocols | `docker cp scripts/protocol_e2e.py ts-backend:/tmp/ && docker exec ts-backend python /tmp/protocol_e2e.py all` | `/ws/chat`, `/ws/voice`, `/exotel/ws` |
+| Live protocols | `docker cp scripts/protocol_e2e.py ts-backend:/tmp/ && docker exec ts-backend python /tmp/protocol_e2e.py all` | `/ws/chat`, `/ws/voice` (Novita STT, HI + EN), `/exotel/ws` |
+| Backup restore | `deploy/scripts/verify-backup.sh` | newest encrypted archive restored into scratch containers |
 
 The live scripts call paid APIs, but each run is small (a few cents).
 
@@ -440,7 +574,9 @@ real Exotel phone call.
 | Dispatch 422 `INVALID_TARGET_INSTANCE` / `TARGET_ITEM_NOT_FOUND` | `SIGNALS_INSTANCE_URL` must equal the contract's `instances[].url` and Signals' `API_DOMAIN`; items carry the URL they were created with |
 | Signals PATCH `INVALID_ITEM_STATE` after editing the contract | stale compiled-schema cache in the container's tmpdir — `deploy/ts.sh up -d --force-recreate signals-api` |
 | POST returns 403 `csrf` behind a new proxy | the front proxy must forward `Host` (with port) and `X-Forwarded-Proto` |
-| Everyone rate-limited together | front proxy is not setting `X-Real-IP` |
+| Everyone rate-limited together | front proxy is not setting `X-Real-IP`, or ts-proxy's `set_real_ip_from` does not cover the Docker gateway |
+| Site 502/connection reset right after `nginx -s reload` in ts-proxy | stale directory bind mount (empty conf.d) — `deploy/ts.sh up -d --no-deps --force-recreate proxy` (§10) |
+| Voice/chat "service is busy" / "time limit" | intentional public-exposure caps (§10); tune `WS_MAX_*` / `WS_TICKET_GLOBAL_PER_HOUR` |
 | WebSocket closes 4401 | ticket expired or reused (page reload mints a new one); `WS_TICKET_SECRET` identical in web and backend |
 | Voice says "technical problem" | `deploy/ts.sh logs backend \| grep -E "novita|Saaras|Bulbul"`; `[latency]` lines show per-stage timings |
 | Assamese has no audio | expected until Sarvam enables Bulbul `as-IN` (log: `Bulbul as-IN unavailable (HTTP 400)`) |

@@ -262,6 +262,9 @@ class AssameseDispatcherSession(HindiDispatcherSession):
     _llm_task = "voice_as"               # llm_reasoning task -> NOVITA_MODEL_VOICE_AS
     _tts_speaker = _AS_TTS_SPEAKER
     _L_APOLOGY = _RECONNECT_APOLOGY["hi-IN"]  # substituted to Assamese in _speak_or_fallback
+    # Keep the model-written post-submit acknowledgment for Assamese (the code-
+    # composed one is Hindi/English only; Assamese behaviour is unchanged).
+    _L_SUBMIT_ACK = None
 
     @staticmethod
     def _system_prompt() -> str:

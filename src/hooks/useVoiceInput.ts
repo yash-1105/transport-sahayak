@@ -1,24 +1,23 @@
 import { ticketedWsUrl } from "@/lib/wsTicket";
 import { useCallback, useRef, useState } from "react";
 
-// Server-side streaming speech recognition (Sarvam Saaras v3 streaming STT —
-// replaced Google Cloud Speech-to-Text/Chirp in the 2026-12 self-hosted
-// migration), replacing the earlier browser SpeechRecognition implementation. Public contract is unchanged — every field/method below has
-// the exact same name, type, and behavior as before, so ReportPanel.tsx's
+// Server-side speech recognition for the standalone mic button: Novita
+// (MiniMax asr-1.0 served by Novita) since 2026-12-12 — previously Sarvam Saaras
+// v3, before that Google Chirp, and originally browser SpeechRecognition (there
+// is NO browser-recognition fallback). Public contract is unchanged — every
+// field/method below has the same name, type and behavior, so ReportPanel.tsx's
 // VoiceSection needs zero changes.
 //
 // Audio pipeline: mic -> AudioWorklet (public/audio/pcm16-worklet.js, converts
 // to mono PCM16 @ 16kHz) -> WebSocket (binary frames) -> backend /ws/voice
-// (severity_engine/voice_stream.py) -> Sarvam Saaras v3 (server-side VAD).
-// The backend sends back JSON text frames: {"type":"interim"|"final","text":
-// string} or {"type":"error","message":string}. Saaras in VAD mode emits a
-// FINAL per detected utterance and no interim partials, so interimTranscript
-// simply stays empty (the contract is unchanged).
-
-// "as-IN" (Assamese) is a valid locale for the conversational DISPATCHER
-// (useVoiceDispatcher → /ws/dispatcher, Saaras STT). The plain text-mode STT
-// (useVoiceInput → /ws/voice, voice_stream.py) accepts en-IN/hi-IN/as-IN; its
-// UI selector stays EN/HI as before.
+// (severity_engine/voice_stream.py). The backend segments the stream into
+// utterances (energy VAD) and transcribes each one with Novita — incremental
+// file-based transcription, not native streaming — sending back JSON text
+// frames: {"type":"final","text":string} per utterance shortly after the
+// speaker pauses, or {"type":"error","message":string}. No interim partials are
+// produced, so interimTranscript simply stays empty (contract unchanged).
+// The plain text-mode STT accepts en-IN/hi-IN/as-IN (Assamese unverified);
+// its UI selector stays EN/HI as before.
 export type VoiceLocale = "en-IN" | "hi-IN" | "as-IN";
 
 export interface UseVoiceInput {
@@ -48,8 +47,10 @@ const TARGET_SAMPLE_RATE = 16000;
 // full sentence never made it back because the client had already hung up).
 const END_OF_AUDIO_SIGNAL = "__end__";
 // Safety net: force-close if the server hasn't closed on its own by then
-// (e.g. it hung, or the end-of-audio signal never arrived).
-const STOP_GRACE_MS = 5000;
+// (e.g. it hung, or the end-of-audio signal never arrived). The server flushes
+// the last utterance through one Novita transcription request and bounds that
+// wait itself (VOICE_STT_FINAL_WAIT_S, 12 s) — this must stay above it.
+const STOP_GRACE_MS = 15000;
 
 interface TranscriptEvent {
   type: "interim" | "final" | "error";

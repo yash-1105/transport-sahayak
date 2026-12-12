@@ -12,6 +12,12 @@ services are **Novita** (LLM reasoning) and **Sarvam** (speech). No Google Cloud
 Gemini / Supabase / Vercel / Railway. Deployment, operations and troubleshooting:
 **[`SELF_HOSTED_DEPLOYMENT.md`](./SELF_HOSTED_DEPLOYMENT.md)**.
 
+**Public POC URL: https://srv1702669.hstgr.cloud** — HTTPS (Let's Encrypt, auto-renewed) via the
+server's host nginx in front of the stack. It is a controlled proof-of-concept: do not use it for real
+emergencies or real citizen data (call **112** in an emergency). Deferred on purpose: Assamese speech
+output (Sarvam `as-IN` TTS is beta-gated — Assamese replies appear as on-screen text), live traffic
+(drive times are road-network estimates), and the Exotel phone line (code kept, not publicly exposed).
+
 > **Honesty over impressiveness.** This is a POC and it never fakes real-time data. There is no live
 > ambulance GPS, no invented ETAs, no "dispatched & tracked" status. Drive times are clearly labelled
 > as *estimates* ("vehicle leaving now"), a dispatch is only ever a *notification record*, and all
@@ -62,7 +68,7 @@ Gemini / Supabase / Vercel / Railway. Deployment, operations and troubleshooting
 ## Architecture
 
 ```
- Browser / Exotel ── HTTPS (front TLS) ──▶ ts-proxy (nginx, 127.0.0.1:8091)
+ Browser ── HTTPS https://srv1702669.hstgr.cloud (host nginx, Let's Encrypt) ──▶ ts-proxy (nginx, 127.0.0.1:8091)
                                              ├─ /, /api/*  → ts-web      Next.js 16 (auth, CSRF, rate limits)
                                              ├─ /ws/*, /exotel/ws → ts-backend  FastAPI (voice, chat, STT, severity)
                                              └─ /map/*     → PMTiles, style, glyphs, sprites
@@ -83,6 +89,7 @@ Gemini / Supabase / Vercel / Railway. Deployment, operations and troubleshooting
 | Responder data | Signals DPG responder registry (Aggregator) — OSM POIs ingested offline |
 | Severity | Python rule-first engine; Novita reads free text only, never overrides rules |
 | Voice (EN / HI / AS) | Sarvam Saaras v3 → Novita (`zai-org/glm-5.3-flash`) → Sarvam Bulbul v3 |
+| Standalone mic dictation (`/ws/voice`) | Novita speech recognition (MiniMax `asr-1.0` served by Novita) — server-side VAD segmentation, one transcription request per utterance (incremental, not native streaming) |
 | Text chat | Novita (`tencent/hy4-flash`) |
 | Accounts / DB | PostgreSQL + scrypt passwords + HttpOnly session cookies |
 | State | Zustand · i18n via a flat EN/HI/AS string map |
@@ -115,6 +122,7 @@ are empty — nothing else breaks.
 python tests.py                                  # Python regression suite (no network)
 npm run typecheck && npm run build && npx eslint
 python3 scripts/selfhost_smoke.py                # HTTP end-to-end against a running stack
+deploy/scripts/verify-backup.sh                  # restore newest encrypted backup into scratch containers
 ```
 Live voice/chat/Exotel protocol tests: `scripts/voice_e2e.py`, `scripts/protocol_e2e.py`
 (see the deployment guide).

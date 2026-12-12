@@ -116,6 +116,7 @@ export default function OperatorCallAnalytics() {
       setLoading(false);
     }
   }, []);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount; the only synchronous setState is the loading flag for that request
   useEffect(() => { void load(); }, [load]);
 
   const o = data?.overall;

@@ -101,6 +101,46 @@ app.add_middleware(
 )
 
 
+# ── Public-exposure guards for the browser AI WebSockets ─────────────────────
+# Every session drives paid Novita/Sarvam calls, so besides the single-use
+# ticket each one is bounded in wall-clock time, and the number of concurrent
+# AI sessions in this process is capped. Overflow is refused with an explicit
+# message (close 4429) — never queued silently.
+_WS_MAX_SESSION_S = {
+    "voice": float(os.environ.get("WS_MAX_SESSION_S_VOICE", "660")),       # STT: 10 min audio cap + flush
+    "dispatcher": float(os.environ.get("WS_MAX_SESSION_S_DISPATCHER", "1200")),
+    "chat": float(os.environ.get("WS_MAX_SESSION_S_CHAT", "1800")),
+}
+_WS_MAX_CONCURRENT = int(os.environ.get("WS_MAX_CONCURRENT_SESSIONS", "24"))
+_ws_active = 0
+
+
+async def _run_bounded(websocket: WebSocket, scope: str, coro) -> None:
+    """Run one authorised WS session under the concurrency + duration caps."""
+    global _ws_active
+    if _ws_active >= _WS_MAX_CONCURRENT:
+        coro.close()
+        logger.warning("Refusing /ws/%s: %d concurrent AI sessions (cap %d)", scope, _ws_active, _WS_MAX_CONCURRENT)
+        await _safe_send_json(websocket, {"type": "error", "message": "The service is busy right now. Please try again in a minute."})
+        try:
+            await websocket.close(code=4429)
+        except Exception:
+            pass
+        return
+    _ws_active += 1
+    try:
+        await asyncio.wait_for(coro, timeout=_WS_MAX_SESSION_S.get(scope, 1200.0))
+    except asyncio.TimeoutError:
+        logger.warning("/ws/%s session reached its %.0fs limit; closing", scope, _WS_MAX_SESSION_S.get(scope, 1200.0))
+        await _safe_send_json(websocket, {"type": "error", "message": "Session time limit reached. Please start a new session."})
+        try:
+            await websocket.close(code=4408)
+        except Exception:
+            pass
+    finally:
+        _ws_active -= 1
+
+
 async def _authorize_ws(websocket: WebSocket, scope: str) -> bool:
     """Accept the socket, then require a valid single-use ticket (ws_auth.py).
     On failure send one error frame and close with 4401 (policy violation)."""
@@ -321,10 +361,19 @@ async def _safe_send_json(websocket: WebSocket, payload: dict) -> None:
 
 @app.websocket("/ws/voice")
 async def voice_stream_ws(websocket: WebSocket) -> None:
+    if not await _authorize_ws(websocket, "voice"):
+        return
+    await _run_bounded(websocket, "voice", _voice_session(websocket))
+
+
+async def _voice_session(websocket: WebSocket) -> None:
     """
-    Streaming speech-to-text over WebSocket, backed by Sarvam Saaras v3 —
-    see severity_engine/voice_stream.py (Google Chirp before the 2026-12
-    self-hosted migration).
+    Standalone speech-to-text over WebSocket, backed by Novita (MiniMax
+    asr-1.0 via Novita) with server-side utterance segmentation — see
+    severity_engine/voice_stream.py. Incremental file-based transcription,
+    NOT native streaming STT (Sarvam Saaras before 2026-12-12, Google Chirp
+    before the self-hosted migration). The conversational voicebots still use
+    Saaras — this endpoint only.
 
     Client protocol: connect with ?locale=en-IN, hi-IN or as-IN (defaults to
     en-IN if omitted/unrecognized) and ?ticket=<ws ticket>. After the
@@ -338,17 +387,15 @@ async def voice_stream_ws(websocket: WebSocket) -> None:
     raced and silently dropped the last utterance during testing, hence the
     explicit end-of-audio signal instead of relying on close alone. Server
     sends JSON text frames back: {"type": "final", "text": "..."} per
-    utterance (Saaras emits no partials, so "interim" is never sent), or
+    utterance (no partials, so "interim" is never sent), or
     {"type": "error", "message": "..."}.
     """
-    if not await _authorize_ws(websocket, "voice"):
-        return
     language_code = websocket.query_params.get("locale", "")
     if language_code not in SUPPORTED_LANGUAGES:
         language_code = "en-IN"
     logger.info("Client connected to /ws/voice (language=%s)", language_code)
 
-    audio_queue: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
+    audio_queue: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue(maxsize=200)  # ~20 s of 100 ms chunks
     chunks_received = 0
 
     async def receive_loop() -> None:
@@ -410,6 +457,12 @@ async def voice_stream_ws(websocket: WebSocket) -> None:
 
 @app.websocket("/ws/dispatcher")
 async def dispatcher_ws(websocket: WebSocket) -> None:
+    if not await _authorize_ws(websocket, "dispatcher"):
+        return
+    await _run_bounded(websocket, "dispatcher", _dispatcher_session(websocket))
+
+
+async def _dispatcher_session(websocket: WebSocket) -> None:
     """
     Conversational voice dispatcher over WebSocket.
 
@@ -431,8 +484,6 @@ async def dispatcher_ws(websocket: WebSocket) -> None:
     {"type":"interrupted"}, {"type":"transcript",...} (internal, not
     rendered), or {"type":"error","message":...}.
     """
-    if not await _authorize_ws(websocket, "dispatcher"):
-        return
     language_code = websocket.query_params.get("locale", "")
     if language_code not in DISPATCHER_LANGUAGES:
         language_code = "en-IN"
@@ -467,6 +518,12 @@ async def dispatcher_ws(websocket: WebSocket) -> None:
 
 @app.websocket("/ws/chat")
 async def chat_ws(websocket: WebSocket) -> None:
+    if not await _authorize_ws(websocket, "chat"):
+        return
+    await _run_bounded(websocket, "chat", _chat_session(websocket))
+
+
+async def _chat_session(websocket: WebSocket) -> None:
     """English-only AI TEXT-chat dispatcher (typed, no audio). Backed by
     severity_engine/dispatcher_chat.TextChatSession, which SUBCLASSES the shared
     DispatcherSession to reuse its tool handlers / DispatcherState / next_question
@@ -476,8 +533,6 @@ async def chat_ws(websocket: WebSocket) -> None:
     minus every audio frame, plus {user_text} in / {assistant_text} out. English
     only — no locale routing. Degrades to deterministic replies if Novita is
     unavailable; never touches the voice endpoints or Exotel."""
-    if not await _authorize_ws(websocket, "chat"):
-        return
     logger.info("Client connected to /ws/chat")
     session = TextChatSession(websocket)
     try:

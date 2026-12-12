@@ -84,9 +84,9 @@ _SOPS = [
 
 _GENERAL_SOP = {
     "key": "general",
-    "en": "Please stay calm, and keep everyone at a safe distance from moving traffic. Help is on the way.",
-    "hi": "कृपया शांत रहें। सभी लोगों को यातायात से सुरक्षित दूरी पर रखें। सहायता रास्ते में है।",
-    "as": "অনুগ্ৰহ কৰি শান্ত থাকক। সকলোকে চলাচল কৰা যান-বাহনৰ পৰা নিৰাপদ দূৰত্বত ৰাখক। সহায় আহি আছে।",
+    "en": "Please stay calm, and keep everyone at a safe distance from moving traffic. The emergency services have been notified.",
+    "hi": "कृपया शांत रहें। सभी लोगों को यातायात से सुरक्षित दूरी पर रखें। आपातकालीन सेवाओं को सूचित कर दिया गया है।",
+    "as": "অনুগ্ৰহ কৰি শান্ত থাকক। সকলোকে চলাচল কৰা যান-বাহনৰ পৰা নিৰাপদ দূৰত্বত ৰাখক। জৰুৰীকালীন সেৱাসমূহক খবৰ দিয়া হৈছে।",
 }
 
 
@@ -419,7 +419,7 @@ def _build_chat_briefing_instruction(state) -> str:
         "1. One short sentence confirming the report has been filed and that the nearest emergency "
         "services have been notified and are being arranged right now (services NOTIFIED — never "
         "\"dispatched and tracked\", and NO times/numbers).\n"
-        "2. SAFETY INSTRUCTIONS while help is on the way — give exactly these, briefly, in order:\n"
+        "2. SAFETY INSTRUCTIONS for the caller to follow now — give exactly these, briefly, in order:\n"
         + "\n".join(f"   - {line}" for line in sop_lines)
         + "\n3. CLOSING — finish with these points, in order:\n"
         + "\n".join(f"   - {line}" for line in _CLOSING_CHAT)
@@ -522,7 +522,7 @@ def build_briefing_instruction(state, services: Optional[dict], language_code: s
         "caring human operator wrapping up an emergency call, never a robot reading a checklist. "
         "Use brief natural connectors between parts, and keep the pace calm:\n\n"
         + facts_block
-        + "\n\n2. SAFETY INSTRUCTIONS while help is on the way — give exactly these, briefly and "
+        + "\n\n2. SAFETY INSTRUCTIONS for the caller to follow now — give exactly these, briefly and "
         "clearly, in this order:\n"
         + "\n".join(f"   - {line}" for line in sop_lines)
         + "\n\n3. CLOSING — finish the call with all of these points, in this order:\n"

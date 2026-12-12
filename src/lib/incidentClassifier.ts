@@ -26,6 +26,7 @@ const STOP = new Set([
   // can have injured people) — mirrored from classifier.py's _STOP; see the
   // comment there for the real misclassification this fixed.
   "injured", "injury", "injuries", "casualty", "casualties", "hurt", "wounded",
+  "blood", "bleeding", "bleed", // symptoms, same rule (see classifier.py)
 ]);
 
 const HINDI_STOP = new Set([

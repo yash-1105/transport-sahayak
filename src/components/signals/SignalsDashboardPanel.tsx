@@ -70,6 +70,7 @@ export default function SignalsDashboardPanel() {
   // Always force a fresh rollup on open — Signals caches dashboards for up to
   // an hour per org, and an operator opening this tab wants current numbers.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount; the only synchronous setState is the loading flag for that request
     void load(true);
   }, [load]);
 

@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { GeoPoint } from "@/lib/types";
 import { reverseGeocode } from "@/lib/geocode";
 import { ticketedWsUrl } from "@/lib/wsTicket";
@@ -117,7 +117,12 @@ function chatSupported(): boolean {
 
 export function useTextChat(callbacks: UseTextChatCallbacks): UseTextChat {
   const cbRef = useRef(callbacks);
-  cbRef.current = callbacks;
+  // Keep the latest callbacks for the WS message handler. Synced in a layout
+  // effect (runs synchronously at commit, before any later WS message can be
+  // handled) instead of being written during render.
+  useLayoutEffect(() => {
+    cbRef.current = callbacks;
+  });
 
   const [status, setStatus] = useState<ChatStatus>("idle");
   const [error, setError] = useState<string | null>(null);
