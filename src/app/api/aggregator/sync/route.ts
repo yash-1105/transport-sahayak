@@ -1,16 +1,21 @@
-// POST: trigger a Google Places → Aggregator DPG ingestion run.
-// Google Places is only an ingestion source — the frontend never consumes
-// its responses; it reads /api/aggregator/responders, which serves what
-// this sync stored. Also runs automatically when the responders route
-// detects stale data (see that route), so manual calls are optional ops.
+// POST: run the OpenStreetMap → Aggregator DPG responder-registry ingestion
+// (src/lib/aggregator/osmSync.ts). OSM is only an ingestion source — the
+// frontend reads /api/aggregator/responders, which serves what the registry
+// holds. Operator-only, or the stack's own ops tooling (x-internal-token via
+// deploy/ts.sh ingest-osm).
 
 import { NextResponse } from "next/server";
-import { runGoogleSync } from "@/lib/aggregator/googleSync";
+import { runOsmSync } from "@/lib/aggregator/osmSync";
+import { requireOperator } from "@/lib/server/auth";
+import { isInternalRequest } from "@/lib/server/internal";
 
-export async function POST() {
+export async function POST(req: Request) {
+  if (!isInternalRequest(req)) {
+    const op = await requireOperator(req);
+    if (op instanceof NextResponse) return op;
+  }
   try {
-    const summary = await runGoogleSync();
-    return NextResponse.json(summary);
+    return NextResponse.json(await runOsmSync());
   } catch (e) {
     return NextResponse.json({
       ran: false,

@@ -1,42 +1,45 @@
 """
-dispatcher_hindi.py — the HINDI conversational voice dispatcher.
+dispatcher_hindi.py — the shared Sarvam-pipeline voice dispatcher (Hindi; also
+the base class of the English and Assamese dispatchers).
 
-Pipeline (per this feature's spec — replaces Gemini Live for hi-IN only):
+Pipeline:
 
-    caller audio (PCM16/16kHz from the browser)
+    caller audio (PCM16/16kHz from the browser, or resampled Exotel audio)
         → Sarvam Saaras v3 streaming STT           (sarvam_speech.SaarasStream)
-        → Gemini TEXT reasoning w/ function calling (existing Vertex AI client)
-        → the SAME 5 dispatcher tools + incident dataset (dispatcher_live.py)
+        → Novita reasoning w/ function calling      (llm_reasoning.llm_generate)
+        → the SAME dispatcher tools + incident dataset (dispatcher_live.py)
         → Sarvam Bulbul v3 streaming TTS            (sarvam_speech.BulbulStream)
         → PCM16/24kHz back to the browser
 
-English is completely untouched: /ws/dispatcher still runs
-dispatcher_live.DispatcherSession (Gemini Live) for en-IN — app.py only routes
-hi-IN here. This class deliberately SUBCLASSES DispatcherSession so every tool
-handler (_tool_search_incident_type with its vehicle-pair override,
+Self-hosted migration (2026-12): the reasoning layer used to be Sarvam
+sarvam-105b-conversations with a per-turn Gemini (Vertex) fallback. Both were
+replaced by Novita (primary model + one Novita fallback model, reasoning off);
+EVERYTHING else here — STT/TTS streaming, buffers, VAD grace windows,
+barge-in, fillers, the single-round fast path, prompts, tools, interim
+dispatch, briefing — is unchanged. English (dispatcher_english.py) and
+Assamese (dispatcher_assamese.py) subclass this class, so all three languages
+share one proven pipeline.
+
+This class SUBCLASSES DispatcherSession so every tool handler
+(_tool_search_incident_type with its vehicle-pair override,
 _tool_update_form_field's taxonomy validation, _tool_submit_incident's
 hard-gated required fields), the DispatcherState, the deterministic
 next_question computation, and the local-signal backstop are reused
-byte-for-byte rather than duplicated — only the audio/reasoning transport is
-replaced. The browser-facing WebSocket protocol is also identical (ready /
-status / form_update / request_location / submitted / turn_complete /
-transcript / error JSON frames + binary PCM out), so useVoiceDispatcher.ts
-works unchanged apart from Hindi-only playback/barge-in tweaks.
+byte-for-byte rather than duplicated. The browser-facing WebSocket protocol is
+identical (ready / status / form_update / request_location / submitted /
+turn_complete / transcript / error JSON frames + binary PCM out).
 
-Gemini here is the plain generate_content API (google-genai, same Vertex
-service-account client dispatcher_live already initialises) — NOT Gemini Live,
-per spec. Reasoning quality note: unlike the Live pipeline, the model reads
-Saaras's full final transcript of each utterance, so "मेरी कार ट्रक से टकरा गई"
-reaches search_incident_type verbatim — and the deterministic vehicle-pair
-override inherited from dispatcher_live still guarantees a two-vehicle mention
-can never be recorded as Car vs. Car.
+Reasoning quality note: the model reads Saaras's full final transcript of each
+utterance, so "मेरी कार ट्रक से टकरा गई" reaches search_incident_type verbatim —
+and the deterministic vehicle-pair override inherited from dispatcher_live
+still guarantees a two-vehicle mention can never be recorded as Car vs. Car.
 
 LATENCY: conversation history is appended incrementally (never rebuilt), the
-system prompt is kept compact (fewer input tokens = faster time-to-first-
-token), max_output_tokens/tool-round caps are tight, and every turn's timing
-is broken down and logged (see _mark/_LOG_LATENCY) so bottlenecks are visible
-rather than guessed at. See dispatcher_hindi_bench notes in the project
-history for a measured before/after of the Gemini-reasoning portion.
+system prompt is kept compact, max_output_tokens/tool-round caps are tight,
+and every turn's timing is broken down and logged (see _mark/_LOG_LATENCY) so
+bottlenecks are visible rather than guessed at. Comments below that mention
+"Gemini" describe measurements/decisions from the pre-migration backend and
+are kept as history; the live code path has no Google dependency.
 """
 import asyncio
 import json
@@ -48,9 +51,8 @@ from typing import Optional
 
 import httpx
 from fastapi import WebSocket
-from google import genai
-from google.genai import types
-from google.oauth2 import service_account
+
+from . import llm_types as types
 
 from . import local_extract
 from .dispatch_briefing import build_briefing_instruction
@@ -62,7 +64,6 @@ from .dispatcher_live import (
     REQUIRED_FIELDS,
     DispatcherSession,
 )
-from .google_credentials import load_service_account_info
 from .helpline_tools import HELPLINE_TOOL_DECLARATIONS, HelplineToolsMixin
 from .knowledge_base import describe_topics
 from .sarvam_speech import (
@@ -72,89 +73,34 @@ from .sarvam_speech import (
     TTS_SAMPLE_RATE,
     require_api_key,
 )
-from .sarvam_reasoning import (
-    SarvamReasoningError,
-    gemini_history_to_openai_messages,
-    gemini_tools_to_openai,
-    sarvam_generate,
+from .llm_reasoning import (
+    LLMReasoningError,
+    fallback_model_for,
+    history_to_openai_messages,
+    llm_generate,
+    tools_to_openai,
 )
 
 logger = logging.getLogger("dispatcher_hindi")
 
-# Text-reasoning model — deliberately the plain generate_content family, not a
-# Live model. Runs on the existing Vertex AI credentials via dispatcher_live's
-# cached client, so no new authentication of any kind. gemini-2.5-flash is the
-# newest flash generation actually available on this project/region — verified
-# live: gemini-2.0-flash now 404s on Vertex us-central1 here.
-_TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
-# Change 1 — geographic colocation. Hindi's generate_content calls run against a
-# region CLOSE to the caller/Sarvam (asia-south1 / Mumbai) instead of us-central1,
-# removing a fixed transcontinental round-trip tax on every turn. This is a SEPARATE
-# Vertex client from dispatcher_live._get_client() (which stays us-central1 for
-# English's Gemini Live native-audio model — NOT available in asia-south1), so
-# English is completely untouched. gemini-2.5-flash generate_content is verified
-# available in asia-south1 (measured markedly faster + tighter than us-central1).
-_HINDI_TEXT_LOCATION = os.environ.get("HINDI_VERTEX_LOCATION", "asia-south1")
-_hindi_text_client: Optional[genai.Client] = None
-
-# PRIMARY reasoning backend for the Hindi dispatcher. "sarvam" (default) uses
-# sarvam-105b-conversations (in-region India, no Vertex quota) as primary with
-# Gemini as an automatic per-turn fallback; "gemini" force-disables Sarvam (the
-# Gemini path is always the fallback and stays at asia-south1). English is unaffected.
-_HINDI_REASONING_BACKEND = os.environ.get("HINDI_REASONING_BACKEND", "sarvam").strip().lower()
-
-
-def _get_hindi_text_client() -> genai.Client:
-    """Cached Vertex client for the Hindi text-reasoning calls, pinned to
-    _HINDI_TEXT_LOCATION. Self-contained (its own credential load) so it never
-    perturbs the English Gemini Live client. Same service account, different
-    region — no new auth."""
-    global _hindi_text_client
-    if _hindi_text_client is not None:
-        return _hindi_text_client
-    info = load_service_account_info()
-    if not info:
-        raise RuntimeError(
-            "No Google Cloud credentials found for the Hindi text dispatcher. Set "
-            "GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 or GOOGLE_SERVICE_ACCOUNT_JSON, or "
-            "place the local service account file (local dev)."
-        )
-    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT") or info.get("project_id")
-    if not project_id:
-        raise RuntimeError("Service account JSON has no project_id field.")
-    credentials = service_account.Credentials.from_service_account_info(
-        info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
-    )
-    _hindi_text_client = genai.Client(
-        vertexai=True, project=project_id, location=_HINDI_TEXT_LOCATION, credentials=credentials
-    )
-    logger.info("Hindi Gemini text client initialised (project=%s, model=%s, location=%s)",
-                project_id, _TEXT_MODEL, _HINDI_TEXT_LOCATION)
-    return _hindi_text_client
-# Tighter than a typical chat timeout on purpose -- this is a live phone call,
-# not a background job; a slow attempt should fail fast into the retry/apology
-# path rather than leave the caller stuck on "Thinking..." for many seconds.
-# Lowered 12 -> 7 (2026-07) after "sometimes gets stuck on thinking" reports: a
-# normal conversational turn at thinking_budget=0 completes in ~1-3s, so 7s is
-# ample headroom, and capping it means a hung/slow Vertex call aborts into the
-# single retry quickly instead of hanging the caller. The closing briefing is a
-# genuinely longer single generation (up to _BRIEFING_MAX_OUTPUT_TOKENS) and
-# keeps its own, longer timeout below so it is never cut off.
-_GEMINI_TIMEOUT_S = float(os.environ.get("GEMINI_TEXT_TIMEOUT_S", "7"))
-_BRIEFING_TIMEOUT_S = float(os.environ.get("GEMINI_BRIEFING_TIMEOUT_S", "15"))
-# FAIL-FAST Gemini fallback (used ONLY after Sarvam already failed this turn): a
-# single generate_content call HARD-CAPPED by asyncio.wait_for so the SDK's internal
-# 429 backoff can never 15s-stall the caller. With Sarvam capped too (2 short
-# attempts), a turn's total reasoning time is bounded well under 15s -- an
-# intermittent 15s stall is impossible.
-_GEMINI_FALLBACK_TIMEOUT_S = float(os.environ.get("GEMINI_FALLBACK_TIMEOUT_S", "3.5"))
-_SARVAM_ATTEMPTS = int(os.environ.get("HINDI_SARVAM_ATTEMPTS", "2"))  # primary + one retry before falling back
-# Hard per-attempt cap on the Sarvam call (asyncio.wait_for, dispatcher-level) so the
-# whole turn is bounded regardless of the keep-alive client's own httpx timeout:
-# worst case = _SARVAM_ATTEMPTS x _SARVAM_TIMEOUT_S + _GEMINI_FALLBACK_TIMEOUT_S
-# (2 x 5 + 3.5 = 13.5s < 15s). Sarvam p50 is ~1.8s, so this only bites the rare tail.
-_SARVAM_TIMEOUT_S = float(os.environ.get("SARVAM_REASONING_TIMEOUT_S", "8"))  # 6.5->8: Sarvam's OWN API runs 5-7s/round under India-peak load (benchmarked ~1.8s off-peak). A 7s round timing out at 6.5s -> trial-Gemini fallback costs 6.5+3.5=10s; letting Sarvam finish is ~7s AND avoids the (slow, trial) Gemini the user is trying to avoid. Worst-case turn: 8 + 3.5 (fail-fast Gemini, no retry) = 11.5s < 15s.
-# Each round is a full network round-trip to Vertex. The prompt now demands
+# Reasoning runs on Novita (OpenAI-compatible chat completions — see
+# llm_reasoning.py) with extended reasoning disabled. The model is chosen per
+# language by llm_reasoning.model_for(self._llm_task) (NOVITA_MODEL_VOICE_HI for
+# Hindi), so subclasses (English / Assamese) only set _llm_task. There is no
+# other provider and no cross-provider fallback (self-hosted migration, 2026-12).
+# Per-round hard caps (asyncio.wait_for, dispatcher-level), so a turn's total
+# reasoning time is always bounded no matter what the HTTP client does:
+#   primary model  : up to _LLM_ATTEMPTS tries x _LLM_TIMEOUT_S (a timeout skips the retry)
+#   fallback model : ONE fail-fast try x _LLM_FALLBACK_TIMEOUT_S (NOVITA_FALLBACK_MODEL)
+# Worst case per round: 2 x 6 + 4 = 16s only if BOTH Novita models hard-error
+# twice; the normal case is one ~1s call (benchmarked, docs/MODEL_SELECTION.md).
+# The closing briefing is one genuinely long generation and gets
+# _BRIEFING_TIMEOUT_S on both models so it is never cut off.
+_LLM_TIMEOUT_S = float(os.environ.get("VOICE_LLM_TIMEOUT_S", "6"))
+_LLM_FALLBACK_TIMEOUT_S = float(os.environ.get("VOICE_LLM_FALLBACK_TIMEOUT_S", "4"))
+_LLM_ATTEMPTS = int(os.environ.get("VOICE_LLM_ATTEMPTS", "2"))  # primary + one retry before the fallback model
+_BRIEFING_TIMEOUT_S = float(os.environ.get("VOICE_BRIEFING_TIMEOUT_S", "15"))
+# Each round is a full network round-trip to the reasoning API. The prompt now demands
 # ALL of a turn's tool calls happen together in one round (see FORM FILLING),
 # so 4 is generous headroom (typically 1 tool round + 1 final-text round).
 _MAX_TOOL_ROUNDS = 4
@@ -223,16 +169,17 @@ _filler_pcm_cache: dict = {}            # text -> PCM16/24kHz bytes (synth once 
 _filler_synth_lock = asyncio.Lock()
 
 
-async def _synthesize_fillers(tts) -> None:
+async def _synthesize_fillers(tts, texts=None) -> None:
     """Synthesize each filler once via `tts` (a BulbulStream) and cache its PCM at
     module level. Idempotent + lock-guarded: only the FIRST call in the whole
     process hits Bulbul; every later turn and later call reuses the cache. Failures
     are non-fatal -- a missing filler is simply skipped at play time and the turn
     proceeds exactly as it does today."""
-    if all(t in _filler_pcm_cache for t in _FILLER_TEXTS):
+    texts = texts or _FILLER_TEXTS
+    if all(t in _filler_pcm_cache for t in texts):
         return
     async with _filler_synth_lock:
-        for t in _FILLER_TEXTS:
+        for t in texts:
             if t in _filler_pcm_cache:
                 continue
             try:
@@ -492,7 +439,7 @@ caller का transcript कभी-कभी थोड़ा अधूरा ह
 
 
 class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
-    """Sarvam-based Hindi dispatcher speaking the same browser protocol as
+    """Sarvam STT/TTS + Novita reasoning dispatcher speaking the same browser protocol as
     DispatcherSession. Only run() and the audio/reasoning transport differ —
     all tools, state, and validation are inherited.
 
@@ -503,8 +450,48 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
     `HelplineToolsMixin`. English (`DispatcherSession`) does not inherit the mixin
     and is unchanged."""
 
+    # ── Language pack ──────────────────────────────────────────────────────
+    # Every language-specific constant the shared methods below read, exposed
+    # as CLASS attributes so a subclass (dispatcher_english.EnglishDispatcher-
+    # Session) can reuse this whole pipeline by swapping data only. For Hindi
+    # each attribute IS the module constant it replaced (same object), so
+    # Hindi's runtime behavior is byte-for-byte unchanged.
+    _language_code = "hi-IN"
+    _llm_task = "voice_hi"          # llm_reasoning task -> NOVITA_MODEL_VOICE_HI
+    _tts_speaker: Optional[str] = None  # None -> SARVAM_TTS_SPEAKER (shubh)
+    _L_OPENING_LINE = _HINDI_OPENING_LINE
+    _L_OPENING_FALLBACK_QUESTION = _OPENING_FALLBACK_QUESTION
+    _L_HOLD_LINE = _HINDI_HOLD_LINE
+    _L_CANONICAL_QUESTIONS = _CANONICAL_QUESTIONS
+    _L_FAST_ACK_NEUTRAL = _FAST_ACK_NEUTRAL
+    _L_FAST_ACK_CRITICAL = _FAST_ACK_CRITICAL
+    _L_OPENERS = _OPENERS
+    _L_OPENER_COMMA_RE = _OPENER_COMMA_RE
+    _L_REPROMPT_LINES = _REPROMPT_LINES
+    _L_STT_FAILURE_LINE = _STT_FAILURE_LINE
+    _L_APOLOGY = _RECONNECT_APOLOGY["hi-IN"]
+    _L_AMBULANCE_RE = _AMBULANCE_REQUEST_RE
+    _L_FILLER_TEXTS = _FILLER_TEXTS
+    _L_SENTENCE_END = "।"            # appended to a fast-path ack lacking a terminator
+    _L_SENTENCE_ENDINGS = "।.!…"
+
+    @staticmethod
+    def _system_prompt() -> str:
+        return _hindi_system_prompt()
+
+    def _interim_dispatch_line(self, services: list) -> str:
+        """The ONE deterministic interim-dispatch reassurance line (Hindi).
+        EMPATHY first, THEN "help is being arranged" -- never dispatched /
+        tracked / ETA (Hard Rules 1/2/5)."""
+        hi_labels = {"ambulance": "एम्बुलेंस", "fire": "दमकल"}
+        named_hi = " और ".join(hi_labels.get(s, s) for s in services)
+        return (
+            f"ओह... यह सुनकर मुझे सचमुच बहुत दुख हुआ। आप हिम्मत रखिए, मैं आपके साथ हूँ। "
+            f"मैं अभी आपके लिए {named_hi} का इंतज़ाम कर रहा हूँ।"
+        )
+
     def __init__(self, websocket: WebSocket):
-        super().__init__(websocket, "hi-IN")
+        super().__init__(websocket, self._language_code)
         self._init_helpline_state()  # _pending_facility / _pending_complaint
         # The call's classified intent for Post-Call Analytics ("accident" once an
         # accident tool runs; "information" once a helpline tool runs and it's not
@@ -519,11 +506,11 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # dispatch are all suppressed so a general call is never forced into the
         # accident form.
         self._accident_mode = False
-        self._history: list = []  # types.Content conversation history for text Gemini
+        self._history: list = []  # llm_types.Content conversation history (canonical, provider-neutral)
         self._audio_queue: "asyncio.Queue[bytes]" = asyncio.Queue()
         self._ended = asyncio.Event()
-        self._stt = SaarasStream("hi-IN")
-        self._tts = BulbulStream("hi-IN")
+        self._stt = SaarasStream(self._language_code)
+        self._tts = BulbulStream(self._language_code, speaker=self._tts_speaker)
         # Set by _watch_for_bargein when a caller interruption is detected via
         # a bare VAD speech_start (no transcript yet) -- tells the next
         # _collect_user_utterance() call that speech is already in progress,
@@ -565,7 +552,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # "help is being arranged", never dispatched/tracked/ETA (Hard Rules).
         self._pending_interim_spoken: Optional[str] = None
         self._gen_config = types.GenerateContentConfig(
-            system_instruction=_hindi_system_prompt(),
+            system_instruction=self._system_prompt(),
             tools=[types.Tool(function_declarations=_TOOL_DECLARATIONS + HELPLINE_TOOL_DECLARATIONS)],
             # Same consistency rationale as the Live Hindi path: lower
             # temperature so every call behaves like the same operator.
@@ -579,22 +566,20 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # _deliver_dispatch_briefing) — identical settings except a ceiling
         # high enough for its genuinely long single reply.
         self._briefing_config = types.GenerateContentConfig(
-            system_instruction=_hindi_system_prompt(),
+            system_instruction=self._system_prompt(),
             tools=[types.Tool(function_declarations=_TOOL_DECLARATIONS + HELPLINE_TOOL_DECLARATIONS)],
             temperature=0.4,
             max_output_tokens=_BRIEFING_MAX_OUTPUT_TOKENS,
             thinking_config=types.ThinkingConfig(thinking_budget=0),
         )
-        # Reasoning backend: Sarvam (sarvam-105b-conversations) PRIMARY + Gemini
-        # per-turn fallback. The SAME shared tool set the Gemini configs use, mapped
-        # once to OpenAI `tools` for Sarvam. Sarvam reads the (possibly Exotel-
-        # overridden) system instruction off the gen config at call time, so every
-        # deterministic layer and prompt tweak applies identically to both backends.
-        self._use_sarvam = _HINDI_REASONING_BACKEND == "sarvam"
-        self._openai_tools = gemini_tools_to_openai(_TOOL_DECLARATIONS + HELPLINE_TOOL_DECLARATIONS)
-        self._turn_backend: Optional[str] = None  # which backend served the last round
-        self._quota_hits = 0                        # Vertex 429 / RESOURCE_EXHAUSTED count for this call
-        self._sarvam_http: Optional[httpx.AsyncClient] = None  # persistent keep-alive client (opened in run())
+        # Reasoning backend: Novita (llm_reasoning.py). The shared tool set is
+        # mapped once to OpenAI `tools`; the (possibly Exotel-overridden) system
+        # instruction is read off the gen config at call time, so every
+        # deterministic layer and prompt tweak applies unchanged.
+        self._openai_tools = tools_to_openai(_TOOL_DECLARATIONS + HELPLINE_TOOL_DECLARATIONS)
+        self._turn_backend: Optional[str] = None  # "novita" / "novita-fb" (fallback model) for the last round
+        self._quota_hits = 0                        # HTTP 429 count for this call (rides the [latency] line)
+        self._llm_http: Optional[httpx.AsyncClient] = None  # persistent keep-alive client (opened in run())
         self._turn_index = 0                        # per-turn [latency] line index
         self._call_turns: list = []                 # compact per-turn records -> one end-of-call summary line
         self._fp_skip: Optional[str] = None         # why the fast path bailed this turn (rides the summary line)
@@ -648,7 +633,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         if (
             not self._ambulance_requested
             and self.state.caller_transcript
-            and _AMBULANCE_REQUEST_RE.search(self.state.caller_transcript)
+            and self._L_AMBULANCE_RE.search(self.state.caller_transcript)
         ):
             self._ambulance_requested = True
 
@@ -745,12 +730,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # that line — it can't come out reordered, doubled, or repeated across
         # turns. Honesty (Hard Rules 1/2/5): "being arranged", never
         # dispatched/tracked/ETA.
-        hi_labels = {"ambulance": "एम्बुलेंस", "fire": "दमकल"}
-        named_hi = " और ".join(hi_labels.get(s, s) for s in services)
-        self._pending_interim_spoken = (
-            f"ओह... यह सुनकर मुझे सचमुच बहुत दुख हुआ। आप हिम्मत रखिए, मैं आपके साथ हूँ। "
-            f"मैं अभी आपके लिए {named_hi} का इंतज़ाम कर रहा हूँ।"
-        )
+        self._pending_interim_spoken = self._interim_dispatch_line(services)
 
     # Accident tools: calling any of these means the caller is reporting an
     # accident/injury, so enter the accident branch (the deterministic
@@ -796,7 +776,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # Accumulate a compact per-turn record so a WHOLE call's turns are retrievable
         # in ONE end-of-call line even when `railway logs` only shows the last turn.
         rec = f"t{self._turn_index}:{self._turn_backend or '-'}{'/fp' if fastpath else ''}"
-        for k, short in (("sarvam", "s"), ("sarvam_fail", "sX"), ("gemini", "g"), ("tts_total", "tts")):
+        for k, short in (("llm", "r"), ("llm_fail", "rX"), ("llm_fb", "fb"), ("tts_total", "tts")):
             if k in self._turn_stats:
                 rec += f" {short}={self._turn_stats[k] * 1000:.0f}"
         if not fastpath and self._fp_skip:  # WHY this turn didn't fast-path (diagnostic)
@@ -807,7 +787,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
     def _log_call_summary(self) -> None:
         """One end-of-call line listing EVERY turn's backend + timings, so a full
         call is retrievable even if the per-turn lines scrolled out of `railway logs`.
-        q429_total=0 across the whole call proves no turn fell back to Gemini + stalled."""
+        q429_total=0 across the whole call proves no turn was rate-limited."""
         if _LOG_LATENCY and self._call_turns:
             logger.info("[call-latency] turns=%d  q429_total=%d  |  %s",
                         len(self._call_turns), self._quota_hits, "  ".join(self._call_turns))
@@ -816,7 +796,6 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
 
     async def run(self) -> None:
         require_api_key()   # loud SarvamCredentialsError before anything starts
-        gemini_client = _get_hindi_text_client()  # asia-south1 (Change 1); English's us-central1 client untouched
         await self._safe_send_json({"type": "ready"})
 
         pump_task = asyncio.create_task(self._pump_client())
@@ -834,18 +813,11 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # on a dedicated Bulbul stream) so the first conversational turn already has
         # cached audio to play during its thinking gap.
         asyncio.create_task(self._prewarm_fillers())
-        # Persistent Sarvam keep-alive connection: reuse ONE warm pooled connection
-        # across every turn so a turn doesn't pay ~200-300ms of TLS+connect setup each
-        # time (mirrors the Bulbul pre-connect idea). Opened eagerly so the first turn
-        # is already warm; closed in finally. sarvam_generate uses it when passed;
-        # never cancelled mid-handshake. Timeout above the wait_for cap so the
-        # dispatcher-level _SARVAM_TIMEOUT_S stays the single binding bound.
-        if self._use_sarvam:
-            # Client (httpx) timeout must exceed the LONGEST per-call wait_for -- the
-            # briefing uses _BRIEFING_TIMEOUT_S, longer than a regular turn's
-            # _SARVAM_TIMEOUT_S -- else the client would abort the briefing generation
-            # before its wait_for cap and it would (wrongly) fall back to Gemini.
-            self._sarvam_http = httpx.AsyncClient(timeout=max(_SARVAM_TIMEOUT_S, _BRIEFING_TIMEOUT_S) + 1.0)
+        # Persistent keep-alive connection to Novita: reuse ONE warm pooled
+        # connection across every turn so a turn doesn't pay TLS+connect setup
+        # each time. The httpx timeout exceeds the LONGEST per-call wait_for
+        # (the briefing's) so the dispatcher-level caps stay the binding bound.
+        self._llm_http = httpx.AsyncClient(timeout=max(_LLM_TIMEOUT_S, _BRIEFING_TIMEOUT_S) + 1.0)
         try:
             # Resolve GPS upfront (needed to build the first turn's instruction);
             # the pump is already running so the browser's location_result can
@@ -863,7 +835,6 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             # model must NOT greet -- it writes only the location/what-happened
             # question.
             await self._agent_turn(
-                gemini_client,
                 f"(The call has just connected. The 1033 welcome greeting is added "
                 f"automatically at the start of your reply, so do NOT greet or "
                 f"welcome yourself. {location_note} This is an OPEN helpline -- do "
@@ -887,14 +858,14 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                 # speaks this turn — so the reassurance note is voiced in the
                 # same turn the browser gets the interim_dispatch frame.
                 await self._maybe_interim_dispatch()
-                await self._agent_turn(gemini_client, user_text)
+                await self._agent_turn(user_text)
 
             # The report was submitted (the caller was just told to hold the
             # line): wait for the browser's dispatch_update — the SAME
             # responder ETAs the dashboard displays — then deliver the final
             # closing briefing before the call ends.
             if self.state.submitted and not self._ended.is_set():
-                await self._deliver_dispatch_briefing(gemini_client)
+                await self._deliver_dispatch_briefing()
         finally:
             for task in (pump_task, stt_feed_task, keepalive_task):
                 task.cancel()
@@ -904,9 +875,9 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                     pass
             await self._stt.close()
             await self._tts.close()
-            if self._sarvam_http is not None:
+            if self._llm_http is not None:
                 try:
-                    await self._sarvam_http.aclose()
+                    await self._llm_http.aclose()
                 except Exception:
                     pass
             self._log_call_summary()  # one retrievable line of the whole call's turns
@@ -1003,7 +974,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                     self._mark("saaras_total", now - stt_started_at)
                     return " ".join(parts)
                 if not parts and now - waiting_since > _SILENCE_REPROMPT_S and reprompts < _MAX_REPROMPTS:
-                    await self._speak_or_fallback(_REPROMPT_LINES[reprompts])
+                    await self._speak_or_fallback(self._L_REPROMPT_LINES[reprompts])
                     await self._safe_send_json({"type": "turn_complete"})
                     await self._enter_listening()
                     reprompts += 1
@@ -1026,7 +997,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                 # Saaras exhausted its automatic reconnects — tell the caller
                 # in Hindi and keep listening (SaarasStream will retry again
                 # on the next audio chunk).
-                await self._speak_or_fallback(_STT_FAILURE_LINE)
+                await self._speak_or_fallback(self._L_STT_FAILURE_LINE)
                 await self._safe_send_json({"type": "turn_complete"})
                 await self._enter_listening()
                 waiting_since = time.monotonic()
@@ -1041,9 +1012,9 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             self._stt.drain_events()
         await self._safe_send_json({"type": "status", "state": "listening"})
 
-    # ── Reasoning (text Gemini) ──────────────────────────────────────────────
+    # ── Reasoning (Novita) ──────────────────────────────────────────────
 
-    async def _agent_turn(self, gemini_client, user_text: str, config=None) -> None:
+    async def _agent_turn(self, user_text: str, config=None) -> None:
         """One full agent turn: reason (with tool calls) → speak → hand the
         turn back to the caller. Mirrors the Live path's client-facing
         status/turn_complete choreography exactly. `config` overrides the
@@ -1072,7 +1043,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         if _FILLER_ENABLED and not self._opening_line_pending and config is None:
             self._ack_filler_active = True
             filler_task = asyncio.create_task(self._play_filler())
-        reply = await self._reason(gemini_client, user_text, config=config)
+        reply = await self._reason(user_text, config=config)
         if filler_task is not None:
             try:
                 await filler_task  # filler playback finished before the reply -> no overlap/clip
@@ -1092,9 +1063,9 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             # automatically, so its reply is just the location/what-happened
             # question -- never the greeting itself.
             self._opening_line_pending = False
-            body = self._render_for_speech(reply) if reply else _OPENING_FALLBACK_QUESTION
+            body = self._render_for_speech(reply) if reply else self._L_OPENING_FALLBACK_QUESTION
             completed = await self._speak_or_fallback(
-                f"{_HINDI_OPENING_LINE} {body}", allow_bargein=False
+                f"{self._L_OPENING_LINE} {body}", allow_bargein=False
             )
         elif self._pending_interim_spoken:
             # #4 (staged dispatch): the ONE interim-dispatch turn is spoken
@@ -1106,7 +1077,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             interim = self._pending_interim_spoken
             self._pending_interim_spoken = None
             missing = self._compute_still_missing()
-            question = _CANONICAL_QUESTIONS.get(missing[0]) if missing else None
+            question = self._L_CANONICAL_QUESTIONS.get(missing[0]) if missing else None
             if question:
                 spoken = f"{interim} {question}"
             else:
@@ -1130,7 +1101,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         self._mark("turn_total", time.monotonic() - turn_start)
         self._log_turn_stats()
 
-    async def _deliver_dispatch_briefing(self, gemini_client) -> None:
+    async def _deliver_dispatch_briefing(self) -> None:
         """The final turn of a submitted call: wait (bounded) for the
         browser's dispatch_update frame — the SAME responder ETAs the
         dashboard is already displaying, never recomputed here — then speak
@@ -1143,7 +1114,7 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # right after the post-submit ack. Uses the same Bulbul-or-text path
         # every reply uses; carries no ETA data.
         if not self._ended.is_set():
-            await self._speak_or_fallback(_HINDI_HOLD_LINE)
+            await self._speak_or_fallback(self._L_HOLD_LINE)
         try:
             await asyncio.wait_for(self._dispatch_ready.wait(), timeout=_DISPATCH_WAIT_S)
         except asyncio.TimeoutError:
@@ -1151,9 +1122,9 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                            _DISPATCH_WAIT_S)
         if self._ended.is_set():
             return
-        instruction = build_briefing_instruction(self.state, self._dispatch_info, "hi-IN")
+        instruction = build_briefing_instruction(self.state, self._dispatch_info, self._language_code)
         self._turn_stats = {}
-        await self._agent_turn(gemini_client, instruction, config=self._briefing_config)
+        await self._agent_turn(instruction, config=self._briefing_config)
         await self._safe_send_json({"type": "call_complete"})
 
     async def _preconnect_tts(self) -> None:
@@ -1167,23 +1138,25 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         """One-time (per process) filler pre-synthesis, kicked off at call start on
         a DEDICATED Bulbul stream so it never serialises with the reply TTS
         (self._tts). After the first call the module cache is warm and this no-ops."""
-        if not _FILLER_ENABLED or all(t in _filler_pcm_cache for t in _FILLER_TEXTS):
+        if not _FILLER_ENABLED or all(t in _filler_pcm_cache for t in self._L_FILLER_TEXTS):
             return
-        tts = BulbulStream(self._language)
+        # (Was BulbulStream(self._language) -- an AttributeError on every call in
+        # the original deployment too, so fillers never actually played.)
+        tts = BulbulStream(self._language_code, speaker=self._tts_speaker)
         try:
-            await _synthesize_fillers(tts)
+            await _synthesize_fillers(tts, self._L_FILLER_TEXTS)
         finally:
             await tts.close()
 
     def _next_filler_text(self) -> Optional[str]:
         """Next cached filler in rotation, avoiding an immediate repeat. None if none
         are synthesized yet (the turn then simply proceeds with no filler)."""
-        available = [t for t in _FILLER_TEXTS if t in _filler_pcm_cache]
+        available = [t for t in self._L_FILLER_TEXTS if t in _filler_pcm_cache]
         if not available:
             return None
-        for _ in range(len(_FILLER_TEXTS)):
-            self._filler_idx = (self._filler_idx + 1) % len(_FILLER_TEXTS)
-            cand = _FILLER_TEXTS[self._filler_idx]
+        for _ in range(len(self._L_FILLER_TEXTS)):
+            self._filler_idx = (self._filler_idx + 1) % len(self._L_FILLER_TEXTS)
+            cand = self._L_FILLER_TEXTS[self._filler_idx]
             if cand in _filler_pcm_cache and cand != self._last_filler:
                 self._last_filler = cand
                 return cand
@@ -1234,24 +1207,24 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         # reaches Bulbul -- prompting alone can't guarantee the model never
         # echoes them.
         text = _strip_meta_leak(text)
-        rendered = _OPENER_COMMA_RE.sub(lambda m: f"{m.group(1)}... ", text, count=1)
-        opener = next((o for o in _OPENERS if rendered.startswith(o)), None)
+        rendered = self._L_OPENER_COMMA_RE.sub(lambda m: f"{m.group(1)}... ", text, count=1)
+        opener = next((o for o in self._L_OPENERS if rendered.startswith(o)), None)
         if opener is not None and opener == self._last_opener:
             rendered = rendered[len(opener):].lstrip()
-            opener = next((o for o in _OPENERS if rendered.startswith(o)), None)
+            opener = next((o for o in self._L_OPENERS if rendered.startswith(o)), None)
         self._last_opener = opener
         return rendered
 
-    async def _reason(self, gemini_client, user_text: str, config=None) -> str:
+    async def _reason(self, user_text: str, config=None) -> str:
         self._history.append(types.Content(role="user", parts=[types.Part(text=user_text)]))
         self._turn_backend = None
         spoken_fallback = ""
         for _round_num in range(_MAX_TOOL_ROUNDS):
-            got = await self._reason_round(gemini_client, config)
+            got = await self._reason_round(config)
             if got is None:
                 # BOTH backends failed with no usable output this round -- apologize
                 # in Hindi and keep the call alive rather than dying silently.
-                return spoken_fallback or _RECONNECT_APOLOGY["hi-IN"]
+                return spoken_fallback or self._L_APOLOGY
             text, function_calls, model_parts = got
             # Append the model turn to the CANONICAL Gemini-format history that
             # drives both backends (with an explicit "model" role -- a stricter
@@ -1261,15 +1234,18 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             if not function_calls:
                 # Never return silence -- an empty/blocked response still produces a
                 # spoken reply rather than leaving the caller hanging.
-                return text or spoken_fallback or _RECONNECT_APOLOGY["hi-IN"]
+                return text or spoken_fallback or self._L_APOLOGY
             if text:
                 spoken_fallback = text  # speak-once: only the final round's text is voiced
 
             response_parts = []
+            tool_failed = False
             for fc in function_calls:
                 t0 = time.monotonic()
                 result = await self._dispatch_tool(fc.name, dict(fc.args or {}))
                 self._mark(f"tool:{fc.name}", time.monotonic() - t0)
+                if isinstance(result, dict) and result.get("ok") is False:
+                    tool_failed = True
                 response_parts.append(types.Part(
                     function_response=types.FunctionResponse(
                         id=getattr(fc, "id", None), name=fc.name, response=result,
@@ -1283,9 +1259,16 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
             # _compose_single_round_reply's guards (fast-path tools only; non-empty
             # ack with no '?'; a canonical question exists) still gate identically,
             # and the canonical question is still appended in code.
-            composed = self._compose_single_round_reply(
-                text, {fc.name for fc in function_calls}
-            )
+            # A REJECTED tool call means the caller's answer was NOT recorded:
+            # appending the deterministic next question would re-ask it (or
+            # skip ahead). Give the model its normal second round to correct it.
+            if tool_failed:
+                self._fp_skip = f"{self._fp_skip}>tool-error" if self._fp_skip else "tool-error"
+                composed = None
+            else:
+                composed = self._compose_single_round_reply(
+                    text, {fc.name for fc in function_calls}
+                )
             if composed is not None:
                 # Mirror the exact history shape a normal two-round turn leaves
                 # behind (model: fc+ack / user: results / model: spoken reply),
@@ -1297,92 +1280,71 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
                 self._turn_stats["single_round"] = 0.0  # visible in [latency] logs
                 return composed
         logger.warning("Reasoning used %d tool rounds without a final answer", _MAX_TOOL_ROUNDS)
-        return spoken_fallback or _RECONNECT_APOLOGY["hi-IN"]
+        return spoken_fallback or self._L_APOLOGY
 
-    async def _reason_round(self, gemini_client, config):
-        """One reasoning round, BACKEND-AGNOSTIC. Returns (text, function_calls,
-        model_parts) -- function_calls are types.FunctionCall objects and model_parts
-        are types.Content parts, IDENTICAL in shape per backend so the rest of
-        _reason (tool dispatch, fast-path guards, _history mirroring) is untouched --
-        or None on total failure.
+    async def _reason_round(self, config):
+        """One reasoning round on Novita. Returns (text, function_calls,
+        model_parts) -- function_calls are llm_types.FunctionCall objects and
+        model_parts llm_types.Part, the exact shapes the rest of _reason (tool
+        dispatch, fast-path guards, _history mirroring) has always consumed --
+        or None on total failure (the caller then speaks the apology line).
 
-        Sarvam (sarvam-105b-conversations) is PRIMARY; ANY Sarvam failure this round
-        (exception / non-200 / empty / malformed tool call) falls back to the Gemini
-        path FOR THIS ROUND. HINDI_REASONING_BACKEND=gemini skips Sarvam entirely.
-        Both paths read the same canonical history + the same (possibly Exotel-
-        overridden) system instruction, so the deterministic flow is identical."""
+        The task's PRIMARY model (llm_reasoning.model_for(self._llm_task)) gets
+        up to _LLM_ATTEMPTS tries -- a timeout skips the retry, since a second
+        wait on a slow model only stacks latency -- then ONE fail-fast try on
+        the configured Novita FALLBACK model. Both read the same canonical
+        history + (possibly Exotel-overridden) system instruction, so the
+        deterministic flow is identical whichever model answered."""
         briefing = config is self._briefing_config
-        if self._use_sarvam:
-            system_prompt = (self._briefing_config if briefing else self._gen_config).system_instruction
-            messages = gemini_history_to_openai_messages(self._history, system_prompt)
-            max_tokens = _BRIEFING_MAX_OUTPUT_TOKENS if briefing else _MAX_OUTPUT_TOKENS
-            # The closing briefing is a ONE-TIME ~700-token generation (responder
-            # ETAs + SOPs + closing) -- it needs far more time than a short
-            # conversational turn. An 8s cap trips it into the fast Gemini fallback,
-            # which is ALSO too short for that length (esp. now that Vertex/us-central1
-            # is farther from the Singapore region), so BOTH backends fail and the
-            # caller hears "तकनीकी समस्या" with no ETAs/SOPs. Give the briefing the
-            # generous _BRIEFING_TIMEOUT_S on both backends.
-            sarvam_timeout = _BRIEFING_TIMEOUT_S if briefing else _SARVAM_TIMEOUT_S
-            t0 = time.monotonic()
-            for attempt in range(_SARVAM_ATTEMPTS):  # primary + one retry BEFORE falling back
-                try:
-                    result = await asyncio.wait_for(
-                        sarvam_generate(messages, self._openai_tools, max_tokens=max_tokens, client=self._sarvam_http),
-                        timeout=sarvam_timeout)
-                    self._mark("sarvam", time.monotonic() - t0)
-                    self._turn_backend = "sarvam"
-                    if result.reasoning_tokens:  # expected 0 with reasoning_effort:low -- warn loudly if not
-                        logger.warning("Sarvam returned %d reasoning tokens (reasoning_effort:low expected 0)",
-                                       result.reasoning_tokens)
-                    fcs = [types.FunctionCall(id=tc.id, name=tc.name, args=tc.args) for tc in result.tool_calls]
-                    model_parts = ([types.Part(text=result.text)] if result.text else []) + \
-                        [types.Part(function_call=fc) for fc in fcs]
-                    return result.text, fcs, model_parts
-                except asyncio.TimeoutError:
-                    # A timeout means Sarvam is slow RIGHT NOW -- a second 5s wait
-                    # would just stack another 5s before the same fallback. Don't
-                    # retry; go straight to fail-fast Gemini (caps this at ~5s,
-                    # not 2x5s). This is what turned a real call's round into a
-                    # 10s stall before the Gemini fallback even started.
-                    self._mark("sarvam_fail", time.monotonic() - t0)
-                    logger.warning("Sarvam timed out (>%ss) -> FAIL-FAST Gemini fallback", _SARVAM_TIMEOUT_S)
-                    break
-                except SarvamReasoningError as e:
-                    # A hard error (transport/HTTP/malformed) CAN be transient --
-                    # retry once, then fail-fast to Gemini.
-                    if attempt + 1 < _SARVAM_ATTEMPTS:
-                        logger.warning("Sarvam attempt %d failed (%s), retrying once", attempt + 1, str(e)[:140])
-                        continue
-                    self._mark("sarvam_fail", time.monotonic() - t0)
-                    logger.warning("Sarvam failed %dx (%s) -> FAIL-FAST Gemini fallback", _SARVAM_ATTEMPTS, str(e)[:140])
-            # Sarvam failed/timed out -> Gemini. Regular turns fail-fast (3.5s cap,
-            # no 15s stall); the BRIEFING uses the generous path (fast=False ->
-            # _BRIEFING_TIMEOUT_S + 2 attempts) so a long briefing can actually
-            # finish instead of the caller getting an apology with no ETAs/SOPs.
-            return await self._gemini_round(gemini_client, config, fast=not briefing)
-
-        # Gemini primary (HINDI_REASONING_BACKEND=gemini): its own 2-attempt retry.
-        return await self._gemini_round(gemini_client, config, fast=False)
-
-    async def _gemini_round(self, gemini_client, config, fast: bool):
-        """Gemini generate + parse -> (text, function_calls, model_parts) or None,
-        SAME shape as the Sarvam path. fast=True is the fail-fast FALLBACK (1 attempt,
-        short hard-capped timeout, no sleep) so a Sarvam-failed turn can never
-        15s-stall; fast=False is the gemini-primary path (2-attempt retry)."""
+        system_prompt = (self._briefing_config if briefing else self._gen_config).system_instruction
+        messages = history_to_openai_messages(self._history, system_prompt)
+        max_tokens = _BRIEFING_MAX_OUTPUT_TOKENS if briefing else _MAX_OUTPUT_TOKENS
         t0 = time.monotonic()
-        response = await self._generate_gemini(gemini_client, config, fast)
-        self._mark("gemini", time.monotonic() - t0)
-        self._turn_backend = "gemini"
-        if response is None:
+        for attempt in range(_LLM_ATTEMPTS):
+            try:
+                result = await asyncio.wait_for(
+                    llm_generate(messages, self._openai_tools, task=self._llm_task,
+                                 max_tokens=max_tokens, client=self._llm_http),
+                    timeout=_BRIEFING_TIMEOUT_S if briefing else _LLM_TIMEOUT_S)
+                self._mark("llm", time.monotonic() - t0)
+                self._turn_backend = "novita"
+                return self._normalize_llm_result(result)
+            except asyncio.TimeoutError:
+                self._mark("llm_fail", time.monotonic() - t0)
+                logger.warning("Reasoning timed out (>%ss) -> fallback model", _LLM_TIMEOUT_S)
+                break
+            except LLMReasoningError as e:
+                if "429" in str(e):
+                    self._quota_hits += 1
+                if attempt + 1 < _LLM_ATTEMPTS:
+                    logger.warning("Reasoning attempt %d failed (%s), retrying once", attempt + 1, str(e)[:140])
+                    continue
+                self._mark("llm_fail", time.monotonic() - t0)
+                logger.warning("Reasoning failed %dx (%s) -> fallback model", _LLM_ATTEMPTS, str(e)[:140])
+        fb_model = fallback_model_for(self._llm_task)
+        if not fb_model:
             return None
-        candidate = (response.candidates or [None])[0]
-        if candidate is None or candidate.content is None:
+        t1 = time.monotonic()
+        try:
+            result = await asyncio.wait_for(
+                llm_generate(messages, self._openai_tools, task=self._llm_task, max_tokens=max_tokens,
+                             client=self._llm_http, model=fb_model),
+                timeout=_BRIEFING_TIMEOUT_S if briefing else _LLM_FALLBACK_TIMEOUT_S)
+            self._mark("llm_fb", time.monotonic() - t1)
+            self._turn_backend = "novita-fb"
+            return self._normalize_llm_result(result)
+        except (asyncio.TimeoutError, LLMReasoningError) as e:
+            self._mark("llm_fb", time.monotonic() - t1)
+            logger.warning("Fallback reasoning model failed too (%s)", (str(e) or type(e).__name__)[:140])
             return None
-        model_parts = candidate.content.parts or []
-        text = " ".join(p.text.strip() for p in model_parts if getattr(p, "text", None)).strip()
-        function_calls = [p.function_call for p in model_parts if getattr(p, "function_call", None)]
-        return text, function_calls, model_parts
+
+    def _normalize_llm_result(self, result):
+        if result.reasoning_tokens:  # reasoning_effort:none is expected to yield 0 -- warn loudly if not
+            logger.warning("Reasoning model returned %d reasoning tokens (expected 0)", result.reasoning_tokens)
+        fcs = [types.FunctionCall(id=tc.id, name=tc.name, args=tc.args) for tc in result.tool_calls]
+        model_parts = ([types.Part(text=result.text)] if result.text else []) + \
+            [types.Part(function_call=fc) for fc in fcs]
+        return result.text, fcs, model_parts
 
     def _compose_single_round_reply(self, ack: str, fc_names: set) -> Optional[str]:
         """Compose "model's acknowledgment + code-appended canonical question"
@@ -1420,26 +1382,18 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         missing = self._compute_still_missing()
         if not missing:
             return _skip("nothing-missing")
-        question = _CANONICAL_QUESTIONS.get(missing[0])
+        question = self._L_CANONICAL_QUESTIONS.get(missing[0])
         if question is None:
             return _skip(f"no-canonical-q[{missing[0][:30]}]")
         if not ack:
-            # Empty ack: Sarvam returns tool calls with NO content on EVERY tool
-            # turn AND (per the prompt + observed behavior) makes ALL of a
+            # Empty ack: the OpenAI-style models return tool calls with NO
+            # content on most tool turns AND (per the prompt) make ALL of a
             # statement's tool calls in this one round, so composing now is
             # correct -- rather than lose the fast path to a second reasoning
-            # round (double latency + verbose reply + the round-1 timeout seen on
-            # a real call). This holds whenever Sarvam is the PRIMARY backend --
-            # including a turn Gemini served as the FALLBACK (Sarvam timed out),
-            # since that Gemini call ran the SAME "all tools in one round" prompt.
-            # Only a pure Gemini-PRIMARY config (_use_sarvam False) has the rarer
-            # split-across-rounds behavior, so keep bailing there -- English/Gemini
-            # semantics stay byte-identical.
-            if not self._use_sarvam:
-                return _skip(f"empty-ack-gemini-primary")
+            # round (double latency + verbose reply).
             ack = self._default_fast_ack()
-        if ack[-1] not in "।.!…":
-            ack += "।"
+        if ack[-1] not in self._L_SENTENCE_ENDINGS:
+            ack += self._L_SENTENCE_END
         self._fp_skip = None  # fired -> clear any earlier-round bail reason
         logger.info("Single-round fast path: appended canonical question for %r", missing[0])
         return f"{ack} {question}"
@@ -1448,40 +1402,8 @@ class HindiDispatcherSession(HelplineToolsMixin, DispatcherSession):
         """A short, tone-aware acknowledgment for the fast path when the model
         gave none (Sarvam). Rotates by turn index to avoid a repetitive opener;
         critical incidents get a warmer variant."""
-        pool = _FAST_ACK_CRITICAL if self._is_critical() else _FAST_ACK_NEUTRAL
+        pool = self._L_FAST_ACK_CRITICAL if self._is_critical() else self._L_FAST_ACK_NEUTRAL
         return pool[self._turn_index % len(pool)]
-
-    async def _generate_gemini(self, gemini_client, config, fast: bool):
-        """One (fast=True) or up-to-two (fast=False) Gemini generate_content calls,
-        each HARD-CAPPED by asyncio.wait_for so an SDK-internal 429 backoff can never
-        stall the caller. Counts 429/RESOURCE_EXHAUSTED into q429. Returns the
-        response or None.
-
-        fast=True is the Sarvam FALLBACK path: a single call with a tight timeout and
-        NO inter-attempt sleep, so a fallback turn is bounded to ~_GEMINI_FALLBACK_
-        TIMEOUT_S -- combined with Sarvam's capped attempts, a 15s stall is
-        impossible. fast=False is the gemini-primary path (2 attempts + 0.5s sleep,
-        the briefing keeps its longer timeout)."""
-        if fast:
-            timeout, attempts, sleep_s = _GEMINI_FALLBACK_TIMEOUT_S, 1, 0.0
-        else:
-            timeout = _BRIEFING_TIMEOUT_S if config is self._briefing_config else _GEMINI_TIMEOUT_S
-            attempts, sleep_s = 2, 0.5
-        for attempt in range(attempts):
-            try:
-                return await asyncio.wait_for(
-                    gemini_client.aio.models.generate_content(
-                        model=_TEXT_MODEL, contents=self._history, config=config or self._gen_config,
-                    ),
-                    timeout=timeout,
-                )
-            except Exception as e:
-                if getattr(e, "code", None) == 429 or "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    self._quota_hits += 1  # counted into the [latency] q429 field
-                logger.exception("Gemini text call failed (attempt %d/%d, fast=%s)", attempt + 1, attempts, fast)
-                if sleep_s and attempt + 1 < attempts:
-                    await asyncio.sleep(sleep_s)
-        return None
 
     # ── Speaking (Bulbul) ────────────────────────────────────────────────────
 

@@ -1,14 +1,14 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { useMap } from "@vis.gl/react-google-maps";
+import { Circle, useMap, type MapListener } from "@/components/map/maplibre";
 import type { DbAccident } from "@/lib/types";
 import { C } from "@/lib/design";
 
 // Aggregated, Snapchat-map-style accident-DENSITY heat layer for citizens/guests.
 // It NEVER exposes individual accident reports — no markers, no descriptions, no
 // per-report popups. It grid-buckets reported accidents into coarse geographic
-// cells and draws one translucent google.maps.Circle per cell, warm-coloured and
+// cells and draws one translucent Circle per cell, warm-coloured and
 // sized by how many reports fall in that cell. Managed imperatively via useMap()
 // (there is no <Circle> in @vis.gl), same pattern as ClusteredLayer.
 //
@@ -49,8 +49,8 @@ export default function AccidentDensityLayer({
   onZoneClick: (position: { lat: number; lng: number }, count: number) => void;
 }) {
   const map = useMap();
-  const circlesRef = useRef<google.maps.Circle[]>([]);
-  const listenersRef = useRef<google.maps.MapsEventListener[]>([]);
+  const circlesRef = useRef<Circle[]>([]);
+  const listenersRef = useRef<MapListener[]>([]);
 
   useEffect(() => {
     if (!map) return;
@@ -72,7 +72,7 @@ export default function AccidentDensityLayer({
     // One translucent circle per non-empty cell.
     for (const cell of cells.values()) {
       const b = bucketFor(cell.count);
-      const circle = new google.maps.Circle({
+      const circle = new Circle({
         map,
         center: { lat: cell.lat, lng: cell.lng },
         radius: radiusMetersFor(cell.count),

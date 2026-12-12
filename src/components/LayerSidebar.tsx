@@ -191,7 +191,7 @@ export default function LayerSidebar({
                       <span className="text-[10px] text-amber-600 font-medium">sample data</span>
                     )}
                     {layer.source === "google" && (
-                      <span className="text-[10px] text-blue-500 font-medium">Google Places</span>
+                      <span className="text-[10px] text-blue-500 font-medium">OpenStreetMap</span>
                     )}
                     {loading && (
                       <span className="inline-block w-3 h-3 border-[1.5px] border-gray-300 border-t-gray-600 rounded-full animate-spin" />
@@ -250,7 +250,7 @@ export default function LayerSidebar({
           <p className="text-[10px] text-gray-400 leading-relaxed">
             Tap a layer to toggle visibility on the map.
             <br />
-            Live data from Google Places · Synthetic layers are labelled.
+            POIs from OpenStreetMap via the responder registry · Synthetic layers are labelled.
           </p>
         </div>
       </div>

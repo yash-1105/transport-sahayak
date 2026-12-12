@@ -3,11 +3,11 @@ local_extract.py — deterministic, network-free hazard-signal extraction from f
 
 This is the PRIMARY path for reading fire/hazmat/road-blocked/entrapment/vulnerable-victim
 signals out of an incident description — it always runs, has no external dependency, and
-never fails closed the way an API call can (no key, no quota, no network needed). Gemini's
-extract_hazard_signals() in gemini_client.py is layered on top as a pure bonus when available;
+never fails closed the way an API call can (no key, no quota, no network needed). The LLM's
+extract_hazard_signals() in llm_extract.py (Novita) is layered on top as a pure bonus when available;
 this module is what makes correctness NOT depend on that.
 
-Returns the same shape gemini_client.extract_hazard_signals() returns, so engine.py can merge
+Returns the same shape llm_extract.extract_hazard_signals() returns, so engine.py can merge
 both through the same logic:
     {"fire": bool, "hazmat": bool, "roadBlocked": bool, "entrapment": bool,
      "vulnerableVictim": bool, "estimatedCasualties": int|None, "estimatedVehiclesInvolved": int|None}

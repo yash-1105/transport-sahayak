@@ -1,0 +1,15 @@
+# Keep build contexts small and secret-free.
+.git
+node_modules
+.next
+out
+coverage
+.env
+.env.*
+!.env.example
+**/__pycache__
+**/*.pyc
+design_handoff_ui_redesign
+supabase/.temp
+deploy/config/*.local.env
+*.log

@@ -1,5 +1,13 @@
 # DPG integration — `road_safety` network
 
+> **2026-12 self-hosted migration:** the DPG semantics below are unchanged, but the instance now
+> runs as `ts-signals-api` in the self-hosted Compose project (pinned upstream, see
+> [`deploy/signals/PIN.md`](../deploy/signals/PIN.md)). Bootstrap is `deploy/ts.sh bootstrap-signals`
+> (idempotent, `deploy/signals/bootstrap.mjs`); responder POIs come from OpenStreetMap
+> (`deploy/ts.sh ingest-osm`, Data Origin `openstreetmap`), not Google Places. Railway/Vercel
+> instructions below are historical. See [`SELF_HOSTED_DEPLOYMENT.md`](../SELF_HOSTED_DEPLOYMENT.md) §6.
+
+
 Two clearly separated DPG responsibilities on one locally running Signals
 instance (the `signals-dpg` repo — Fastify + Postgres + Redis, port 2742):
 

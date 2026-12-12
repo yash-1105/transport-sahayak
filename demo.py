@@ -1,4 +1,4 @@
-"""demo.py — runs WITHOUT FastAPI or a Gemini key. Great for a live walk-through."""
+"""demo.py — runs WITHOUT FastAPI or an LLM key. Great for a live walk-through."""
 from severity_engine import engine
 
 DEMOS = [

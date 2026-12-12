@@ -1,6 +1,6 @@
 "use client";
 
-import { useMap } from "@vis.gl/react-google-maps";
+import { useMap } from "@/components/map/maplibre";
 import { C, SHADOW } from "@/lib/design";
 
 // Top-right map control stack: zoom in / zoom out / reset-north. White rounded
@@ -16,8 +16,8 @@ export default function MapControls() {
   };
   const resetNorth = () => {
     if (!map) return;
-    map.setHeading?.(0);
-    map.setTilt?.(0);
+    map.setHeading(0);
+    map.setTilt(0);
   };
 
   const btn: React.CSSProperties = {

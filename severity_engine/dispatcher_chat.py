@@ -21,14 +21,15 @@ INHERIT the shared, deterministic machinery byte-for-byte:
     `_pending_location` / `_dispatch_ready` / `_dispatch_info`.
 Nothing in that machinery is reimplemented. What THIS class adds is only:
   - a text WebSocket run-loop (no STT/TTS, no barge-in, no keep-alive audio),
-  - a Sarvam reasoning turn built directly on `sarvam_reasoning.py`
-    (`sarvam_generate` + the shared tool set), and
-  - a deterministic code-composed reply used if Sarvam fails (never silence).
+  - a Novita reasoning turn built directly on `llm_reasoning.py`
+    (`llm_generate` + the shared tool set; task "chat"), and
+  - a deterministic code-composed reply used if Novita fails (never silence).
 
 It does NOT subclass the voice sessions (HindiDispatcherSession /
 AssameseDispatcherSession) and does NOT touch dispatcher_hindi.py,
-dispatcher_assamese.py, dispatcher_live.py's Gemini-Live path, or the Exotel
-integration. Reasoning is Sarvam (sarvam-105b-conversations), English only.
+dispatcher_assamese.py, dispatcher_english.py, or the Exotel
+integration. Reasoning is Novita (NOVITA_MODEL_CHAT; self-hosted migration
+2026-12 — previously Sarvam sarvam-105b-conversations), English only.
 
 Browser-facing protocol (a strict SUBSET of the voice protocol — the audio
 frames are simply absent): the browser sends {"type":"user_text","text":...},
@@ -57,7 +58,8 @@ from typing import Optional
 
 import httpx
 from fastapi import WebSocket
-from google.genai import types
+
+from . import llm_types as types
 
 from .dispatch_briefing import (
     _CLOSING_CHAT,
@@ -71,11 +73,12 @@ from .dispatcher_live import (
     DispatcherSession,
 )
 from .helpline_tools import HELPLINE_TOOL_DECLARATIONS, HelplineToolsMixin
-from .sarvam_reasoning import (
-    SarvamReasoningError,
-    gemini_history_to_openai_messages,
-    gemini_tools_to_openai,
-    sarvam_generate,
+from .llm_reasoning import (
+    LLMReasoningError,
+    fallback_model_for,
+    history_to_openai_messages,
+    llm_generate,
+    tools_to_openai,
 )
 
 # The chat gets ONE helpline tool: find_nearest_facility (general "nearest
@@ -86,22 +89,23 @@ _FACILITY_DECLARATIONS = [d for d in HELPLINE_TOOL_DECLARATIONS if d["name"] == 
 
 logger = logging.getLogger("dispatcher_chat")
 
-# Sarvam is the ONLY reasoner for chat (no Gemini fallback — the spec's failure
-# mode is "degrade to the deterministic code-composed reply, never silence").
+# Novita is the ONLY reasoner for chat: the primary chat model with a small
+# retry, then one try on the Novita fallback model; if all fail the reply is
+# degraded to the deterministic code-composed text (never silence).
 _MAX_TOOL_ROUNDS = 5
 _MAX_OUTPUT_TOKENS = int(os.environ.get("CHAT_MAX_OUTPUT_TOKENS", "300"))
 _BRIEFING_MAX_OUTPUT_TOKENS = int(os.environ.get("CHAT_BRIEFING_MAX_OUTPUT_TOKENS", "700"))
-_SARVAM_ATTEMPTS = int(os.environ.get("CHAT_SARVAM_ATTEMPTS", "2"))
-_SARVAM_TIMEOUT_S = float(os.environ.get("CHAT_SARVAM_TIMEOUT_S", "8"))
+_LLM_ATTEMPTS = int(os.environ.get("CHAT_LLM_ATTEMPTS", "2"))
+_LLM_TIMEOUT_S = float(os.environ.get("CHAT_LLM_TIMEOUT_S", "8"))
 _BRIEFING_TIMEOUT_S = float(os.environ.get("CHAT_BRIEFING_TIMEOUT_S", "15"))
 
 _OPENING_TEXT = _OPENING_LINE["en-IN"]  # "Welcome to the 1033 Highway Helpline of India."
 
-# Deterministic English questions used ONLY when Sarvam fails, keyed by the hint
+# Deterministic English questions used ONLY when Novita fails, keyed by the hint
 # strings _compute_still_missing() emits (the 3 essentials + every REQUIRED_FIELDS
 # group hint, individual + combined). Coverage over every possible hint is
 # asserted in tests.py, so the fast fallback never falls back to a generic
-# phrasing. The model's OWN questions come from Sarvam guided by next_question;
+# phrasing. The model's OWN questions come from Novita guided by next_question;
 # this is only the safety net so the chat is never left silent.
 _CHAT_QUESTIONS_EN: dict[str, str] = {
     # The three essentials (literal strings from _compute_still_missing).
@@ -170,21 +174,21 @@ HONESTY (never break these): every time you give is an ESTIMATE ("estimated", "a
 class TextChatSession(HelplineToolsMixin, DispatcherSession):
     """English typed-chat dispatcher. Inherits DispatcherSession's shared tool
     handlers / state / sequencing / backstop; mixes in HelplineToolsMixin ONLY to
-    reuse find_nearest_facility. Adds a text run-loop + Sarvam reasoning. No
+    reuse find_nearest_facility. Adds a text run-loop + Novita reasoning. No
     STT/TTS. Does not touch any voice pipeline."""
 
     def __init__(self, websocket: WebSocket):
         super().__init__(websocket, "en-IN")  # shared state/handlers/backstop, English
         self._init_helpline_state()  # _pending_facility (for find_nearest_facility)
-        self._history: list = []  # types.Content conversation history for Sarvam
+        self._history: list = []  # types.Content conversation history for Novita
         self._inbound_text: "asyncio.Queue[Optional[str]]" = asyncio.Queue()
         self._ended = asyncio.Event()
         self._system_prompt = _chat_system_prompt()
         # The SAME 5 accident tools the English/Hindi voice paths use, PLUS
         # find_nearest_facility (general helpline lookups), mapped once to OpenAI
-        # `tools` for Sarvam.
-        self._openai_tools = gemini_tools_to_openai(_TOOL_DECLARATIONS + _FACILITY_DECLARATIONS)
-        self._sarvam_http: Optional[httpx.AsyncClient] = None
+        # `tools` for Novita.
+        self._openai_tools = tools_to_openai(_TOOL_DECLARATIONS + _FACILITY_DECLARATIONS)
+        self._llm_http: Optional[httpx.AsyncClient] = None
         self._opening_pending = True
         # The closing briefing is delivered exactly once (the first time the
         # incident is submitted); after it, the chat stays OPEN so the user can
@@ -203,7 +207,7 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
     async def run(self) -> None:
         await self._safe_send_json({"type": "ready"})
         pump = asyncio.create_task(self._pump())
-        self._sarvam_http = httpx.AsyncClient(timeout=max(_SARVAM_TIMEOUT_S, _BRIEFING_TIMEOUT_S) + 1.0)
+        self._llm_http = httpx.AsyncClient(timeout=max(_LLM_TIMEOUT_S, _BRIEFING_TIMEOUT_S) + 1.0)
         try:
             # Resolve location upfront (browser GPS), same as the voice paths, so
             # the opening reply can confirm it. Non-fatal on timeout/denial.
@@ -214,7 +218,7 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
                 location_note = "No location was detected."
             # Opening reply (greeting + first question). The greeting sentence is
             # added by the model per the prompt; a deterministic fallback covers a
-            # Sarvam failure so the user always sees a greeting + a question.
+            # Novita failure so the user always sees a greeting + a question.
             await self._turn(
                 f"(The chat has just connected. {location_note} Greet with the welcome sentence, "
                 f"confirm the location if one was detected, and ask what happened — all in one short reply.)",
@@ -239,9 +243,9 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
                 await pump
             except (asyncio.CancelledError, Exception):
                 pass
-            if self._sarvam_http is not None:
+            if self._llm_http is not None:
                 try:
-                    await self._sarvam_http.aclose()
+                    await self._llm_http.aclose()
                 except Exception:
                     pass
 
@@ -298,12 +302,12 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
             # Unblock a run-loop waiting on the next user message.
             self._inbound_text.put_nowait(None)
 
-    # ── One reasoning turn (Sarvam + shared tools, text out) ─────────────────
+    # ── One reasoning turn (Novita + shared tools, text out) ─────────────────
     async def _turn(self, user_text: str, opening: bool = False) -> None:
         await self._safe_send_json({"type": "status", "state": "thinking"})
         reply = await self._reason(user_text)
         if not reply:
-            # Sarvam failed / returned nothing usable -> deterministic reply
+            # Novita failed / returned nothing usable -> deterministic reply
             # (never leave the user without a message).
             reply = self._deterministic_reply(opening=opening)
         if opening and not reply.startswith(_OPENING_TEXT):
@@ -320,17 +324,17 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
             await self._safe_send_json({"type": "status", "state": "listening"})
 
     async def _reason(self, user_text: str, briefing: bool = False) -> Optional[str]:
-        """Run Sarvam with the shared tools until it returns a final text reply.
+        """Run Novita with the shared tools until it returns a final text reply.
         Tool calls are dispatched via the INHERITED _dispatch_tool (which sends
         form_update/request_location/submitted and injects next_question via
-        _state_block). Returns the reply text, or None if Sarvam is unavailable
+        _state_block). Returns the reply text, or None if Novita is unavailable
         (the caller then composes a deterministic reply)."""
         self._history.append(types.Content(role="user", parts=[types.Part(text=user_text)]))
         max_tokens = _BRIEFING_MAX_OUTPUT_TOKENS if briefing else _MAX_OUTPUT_TOKENS
-        timeout = _BRIEFING_TIMEOUT_S if briefing else _SARVAM_TIMEOUT_S
+        timeout = _BRIEFING_TIMEOUT_S if briefing else _LLM_TIMEOUT_S
         last_text = ""
         for _round in range(_MAX_TOOL_ROUNDS):
-            result = await self._sarvam_round(max_tokens, timeout)
+            result = await self._llm_round(max_tokens, timeout)
             if result is None:
                 return None  # both attempts failed -> deterministic fallback
             fcs = [types.FunctionCall(id=tc.id, name=tc.name, args=tc.args) for tc in result.tool_calls]
@@ -351,24 +355,37 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
         logger.warning("Chat reasoning used %d tool rounds without a final reply", _MAX_TOOL_ROUNDS)
         return last_text or None
 
-    async def _sarvam_round(self, max_tokens: int, timeout: float):
-        """One Sarvam call with a small retry, hard-capped by wait_for. Returns a
-        NormalizedResult or None if every attempt failed (transport/HTTP/empty)."""
-        messages = gemini_history_to_openai_messages(self._history, self._system_prompt)
-        for attempt in range(_SARVAM_ATTEMPTS):
+    async def _llm_round(self, max_tokens: int, timeout: float):
+        """One Novita call with a small retry on the chat model, then one try on
+        the Novita fallback model, each hard-capped by wait_for. Returns a
+        NormalizedResult or None if every attempt failed."""
+        messages = history_to_openai_messages(self._history, self._system_prompt)
+        for attempt in range(_LLM_ATTEMPTS):
             try:
                 return await asyncio.wait_for(
-                    sarvam_generate(messages, self._openai_tools, max_tokens=max_tokens, client=self._sarvam_http),
+                    llm_generate(messages, self._openai_tools, task="chat", max_tokens=max_tokens,
+                                 client=self._llm_http),
                     timeout=timeout,
                 )
             except asyncio.TimeoutError:
-                logger.warning("Chat Sarvam timed out (>%ss, attempt %d)", timeout, attempt + 1)
-            except SarvamReasoningError as e:
-                logger.warning("Chat Sarvam failed (attempt %d): %s", attempt + 1, str(e)[:160])
+                logger.warning("Chat reasoning timed out (>%ss, attempt %d)", timeout, attempt + 1)
+                break
+            except LLMReasoningError as e:
+                logger.warning("Chat reasoning failed (attempt %d): %s", attempt + 1, str(e)[:160])
+        fb = fallback_model_for("chat")
+        if fb:
+            try:
+                return await asyncio.wait_for(
+                    llm_generate(messages, self._openai_tools, task="chat", max_tokens=max_tokens,
+                                 client=self._llm_http, model=fb),
+                    timeout=timeout,
+                )
+            except (asyncio.TimeoutError, LLMReasoningError) as e:
+                logger.warning("Chat fallback model failed: %s", (str(e) or type(e).__name__)[:160])
         return None
 
     def _deterministic_reply(self, opening: bool = False) -> str:
-        """Code-composed reply used when Sarvam is unavailable — never silence.
+        """Code-composed reply used when Novita is unavailable — never silence.
         Uses the SAME deterministic next_question the shared machinery computes,
         so the fallback still asks the right thing in the right order."""
         missing = self._compute_still_missing()
@@ -408,7 +425,7 @@ class TextChatSession(HelplineToolsMixin, DispatcherSession):
         await self._safe_send_json({"type": "status", "state": "listening"})
 
     def _compose_fallback_briefing(self) -> str:
-        """Deterministic chat closing text (no model call), used if Sarvam is
+        """Deterministic chat closing text (no model call), used if Novita is
         unavailable for the closing turn. Chat-appropriate wording only (no
         "call"/"line"/"disconnect"); the responder ETAs are shown as separate
         countdown cards by the frontend, so this text carries NO arrival-time

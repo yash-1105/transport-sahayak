@@ -4,6 +4,7 @@
 // surface as an error in the incident flow.
 
 import { NextRequest, NextResponse } from "next/server";
+import { rateLimit } from "@/lib/server/rateLimit";
 import {
   SIGNALS_INCIDENT_DOMAIN,
   SIGNALS_INCIDENT_TYPE,
@@ -14,6 +15,8 @@ import {
 import type { AccidentReport } from "@/lib/types";
 
 export async function POST(req: NextRequest) {
+  const limited = rateLimit(req, "signals-publish", 30, 600_000);
+  if (limited) return limited;
   const { incident } = (await req.json()) as { incident: AccidentReport };
   if (!incident?.id) {
     return NextResponse.json({ source: "invalid", error: "incident required" });

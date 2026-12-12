@@ -353,13 +353,19 @@ class BulbulStream:
     showing the text (per spec) rather than leaving the caller in silence.
     """
 
-    def __init__(self, language_code: str = "hi-IN"):
+    def __init__(self, language_code: str = "hi-IN", speaker: Optional[str] = None,
+                 pace: Optional[float] = None):
         self._language = language_code
+        # Per-session voice override (English uses its own Indian-English voice);
+        # None keeps the process-wide SARVAM_TTS_SPEAKER / SARVAM_TTS_PACE, so the
+        # Hindi voice + tuning are unchanged.
+        self._speaker = speaker or TTS_SPEAKER
+        self._pace = pace if pace is not None else TTS_PACE
         self._ws = None
         self._ping_task: Optional[asyncio.Task] = None
         self._closed = False
         # Guards concurrent connect attempts: the dispatcher pre-connects in
-        # parallel with Gemini reasoning (see dispatcher_hindi._agent_turn),
+        # parallel with LLM reasoning (see dispatcher_hindi._agent_turn),
         # and speak() may race it -- without the lock both would open a socket
         # and one would leak.
         self._connect_lock = asyncio.Lock()
@@ -371,7 +377,7 @@ class BulbulStream:
 
     async def ensure_open(self) -> None:
         """Idempotent connect. Called lazily by speak(), and eagerly by the
-        dispatcher while Gemini is still reasoning, so the TLS+config
+        dispatcher while the LLM is still reasoning, so the TLS+config
         handshake overlaps thinking time instead of adding to time-to-first-
         audio on the turn's critical path (matters on the first turn of a
         call and after cancel_current() tore the socket down on a barge-in)."""
@@ -387,9 +393,9 @@ class BulbulStream:
             "type": "config",
             "data": {
                 "target_language_code": self._language,
-                "speaker": TTS_SPEAKER,
+                "speaker": self._speaker,
                 "model": TTS_MODEL,
-                "pace": TTS_PACE,
+                "pace": self._pace,
                 "temperature": TTS_TEMPERATURE,
                 "min_buffer_size": TTS_MIN_BUFFER_CHARS,
                 "max_chunk_length": TTS_MAX_CHUNK_CHARS,
@@ -402,7 +408,7 @@ class BulbulStream:
         await self._ws.send(json.dumps(config))
         if self._ping_task is None:
             self._ping_task = asyncio.create_task(self._pinger())
-        logger.info("Bulbul TTS connected (model=%s, speaker=%s)", TTS_MODEL, TTS_SPEAKER)
+        logger.info("Bulbul TTS connected (model=%s, speaker=%s, language=%s)", TTS_MODEL, self._speaker, self._language)
 
     async def _pinger(self) -> None:
         while not self._closed:

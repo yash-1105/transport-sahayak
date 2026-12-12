@@ -282,7 +282,7 @@ export default function IncidentRecord({
                         <Row label="Source" value="Curated dataset" />
                       )}
                       {h.capabilitySource === "unverified" && (
-                        <Row label="Source" value="Google Places — capability unverified" />
+                        <Row label="Source" value="OpenStreetMap — capability unverified" />
                       )}
                       {rh.reasoning && (
                         <p className="text-[10px] text-gray-400 italic mt-0.5">{rh.reasoning}</p>

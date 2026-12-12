@@ -1,5 +1,10 @@
 # Railway deploy config — Hindi voice-dispatcher latency (geographic colocation)
 
+> **HISTORICAL (pre-2026-12).** Railway is no longer used — the backend runs in the self-hosted
+> `transport-sahayak` Compose project. See [`SELF_HOSTED_DEPLOYMENT.md`](./SELF_HOSTED_DEPLOYMENT.md).
+> `Procfile`, `nixpacks.toml` and `vercel.json` are kept only for reference.
+
+
 The Hindi Exotel phone line's per-turn latency has a large **fixed geographic
 tax**: every turn makes network round-trips to Gemini (Vertex AI) and Sarvam
 (Saaras STT + Bulbul TTS). If the backend and those services are on different

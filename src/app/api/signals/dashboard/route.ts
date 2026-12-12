@@ -3,9 +3,13 @@
 // `source`-tagged empty payload instead of erroring (existing convention).
 
 import { NextRequest, NextResponse } from "next/server";
+import { requireOperator } from "@/lib/server/auth";
 import { signalsFetch } from "@/lib/signalsClient";
 
 export async function GET(req: NextRequest) {
+  // Operator-only Network dashboard — enforced server-side (2026-12).
+  const op = await requireOperator(req);
+  if (op instanceof NextResponse) return op;
   const orgId = process.env.SIGNALS_AGG_ORG_ID;
   if (!orgId || !process.env.SIGNALS_API_KEY) {
     return NextResponse.json({ source: "no_key" });

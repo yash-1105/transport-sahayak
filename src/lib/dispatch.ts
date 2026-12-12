@@ -29,7 +29,7 @@ function fmtVictims(n: number | null): string {
 function fmtDist(km: number | null, min: number | null): string {
   if (km !== null && min !== null) {
     return (
-      `${km.toFixed(1)} km by road (~${Math.round(min)} min, current traffic)\n` +
+      `${km.toFixed(1)} km by road (~${Math.round(min)} min, road-network estimate, no live traffic)\n` +
       `(Est. drive time from facility — vehicle leaving now. We do not track ambulances.)`
     );
   }

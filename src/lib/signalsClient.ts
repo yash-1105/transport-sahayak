@@ -45,12 +45,18 @@ export async function signalsFetch<T>(
       cache: "no-store",
       signal: controller.signal,
     });
-    const body = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string };
+    const body = (await res.json().catch(() => ({}))) as T & {
+      error?: string;
+      message?: string;
+      results?: Array<{ error?: string; message?: string }>;
+    };
     if (!res.ok) {
+      // Batch endpoints (action/perform) report per-entry errors in results[].
+      const first = body?.results?.find((r) => r?.error || r?.message);
       return {
         ok: false,
         reason: "unavailable",
-        detail: `${res.status} ${body?.error ?? ""} ${body?.message ?? ""}`.trim(),
+        detail: `${res.status} ${body?.error ?? first?.error ?? ""} ${body?.message ?? first?.message ?? ""}`.trim(),
       };
     }
     return { ok: true, data: body };

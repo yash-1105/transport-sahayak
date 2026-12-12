@@ -4,10 +4,13 @@
 // additionalProperties:false schema check.
 
 import { NextRequest, NextResponse } from "next/server";
+import { rateLimit } from "@/lib/server/rateLimit";
 import { incidentToItemState, signalsFetch } from "@/lib/signalsClient";
 import type { AccidentReport, AssessmentResult } from "@/lib/types";
 
 export async function POST(req: NextRequest) {
+  const limited = rateLimit(req, "signals-publish", 30, 600_000);
+  if (limited) return limited;
   const { itemId, incident, assessment } = (await req.json()) as {
     itemId: string;
     incident: AccidentReport;

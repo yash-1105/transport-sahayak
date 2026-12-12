@@ -2,7 +2,6 @@
 import React, { useEffect, useState } from "react";
 import { C, RADIUS } from "@/lib/design";
 import { useAuthStore } from "@/store/authStore";
-import { supabaseBrowser } from "@/lib/supabaseBrowser";
 import { reverseGeocode } from "@/lib/geocode";
 import { publishVolunteer } from "@/lib/signalsPublisher";
 import { MapPinIcon, CrosshairIcon, MapIcon } from "@/components/ui/icons";
@@ -92,14 +91,18 @@ export default function SurakshaMitraSheet({ showHindi, onClose }: { showHindi: 
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      if (!supabaseBrowser || !user) { setLoading(false); return; }
-      const { data, error } = await supabaseBrowser
-        .from("suraksha_mitra")
-        .select("*")
-        .eq("user_id", user.id)
-        .maybeSingle();
+      if (!user) { setLoading(false); return; }
+      let data: SurakshaMitraRow | null = null;
+      let failed = false;
+      try {
+        const res = await fetch("/api/suraksha-mitra", { cache: "no-store", credentials: "same-origin" });
+        if (!res.ok) failed = true;
+        else data = ((await res.json()) as { registration: SurakshaMitraRow | null }).registration;
+      } catch {
+        failed = true;
+      }
       if (cancelled) return;
-      if (error) setError("Could not load your registration — you can still fill it in and save.");
+      if (failed) setError("Could not load your registration — you can still fill it in and save.");
       if (data) {
         setForm({
           full_name: s(data.full_name), phone: s(data.phone), email: s(data.email),
@@ -160,18 +163,21 @@ export default function SurakshaMitraSheet({ showHindi, onClose }: { showHindi: 
   }
 
   async function save() {
-    if (!supabaseBrowser || !user) return;
+    if (!user) return;
     if (!canSave || !loc) {
       setError(!loc ? "Please set your location." : "Full name and phone are required.");
       return;
     }
     setSaving(true);
     setError(null);
-    const { error } = await supabaseBrowser
-      .from("suraksha_mitra")
-      .upsert(
-        {
-          user_id: user.id,
+    // Owner-scoped server-side (user_id is the session's user, never ours).
+    let error: string | null = null;
+    try {
+      const res = await fetch("/api/suraksha-mitra", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
           ...form,
           full_name: s(form.full_name).trim(),
           phone: s(form.phone).trim(),
@@ -179,17 +185,20 @@ export default function SurakshaMitraSheet({ showHindi, onClose }: { showHindi: 
           base_lng: loc.lng,
           location_label: loc.label || null,
           coverage_radius_km: radiusKm,
-          status: "registered",
-        },
-        { onConflict: "user_id" }
-      );
+        }),
+      });
+      if (!res.ok) error = String(((await res.json().catch(() => ({}))) as { error?: string }).error ?? "Could not save your registration.");
+    } catch {
+      error = "Network error — please try again.";
+    }
     setSaving(false);
-    if (error) { setError(error.message); return; }
+    if (error) { setError(error); return; }
     setSaved(true);
 
     // Fire-and-forget mirror into the Signals/Aggregator responder registry.
-    // Never awaited; a Signals outage silently no-ops — the Supabase record
-    // above is the source of truth. Registration record only.
+    // Never awaited; a Signals outage silently no-ops — the PostgreSQL record
+    // above is the source of truth (the server builds the mirror from it).
+    // Registration record only.
     publishVolunteer({
       userId: user.id,
       name: s(form.full_name).trim(),

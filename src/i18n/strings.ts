@@ -9,9 +9,9 @@ export const strings = {
   appTagline: { EN: "Guwahati Metropolitan Area, Assam — Road Accident First Response",
                 HI: "गुवाहाटी महानगर, असम — सड़क दुर्घटना प्रथम प्रतिक्रिया",
                 AS: "গুৱাহাটী মহানগৰ, অসম — পথ দুৰ্ঘটনা প্ৰথম সাড়া" },
-  mapSources: { EN: "Map: Google Maps · POI: Google Places · Routing: Google Routes API",
-                HI: "मानचित्र: Google Maps · POI: Google Places · मार्ग: Google Routes API",
-                AS: "মানচিত্ৰ: Google Maps · POI: Google Places · পথ: Google Routes API" },
+  mapSources: { EN: "Map: MapLibre · © OpenStreetMap contributors, OpenMapTiles · Routing: OSRM (road-network estimate, no live traffic)",
+                HI: "मानचित्र: MapLibre · © OpenStreetMap योगदानकर्ता, OpenMapTiles · मार्ग: OSRM (सड़क-नेटवर्क अनुमान, लाइव ट्रैफ़िक नहीं)",
+                AS: "মানচিত্ৰ: MapLibre · © OpenStreetMap অৱদানকাৰী, OpenMapTiles · পথ: OSRM (পথ-নেটৱৰ্ক অনুমান, লাইভ ট্ৰাফিক নহয়)" },
 
   // ── Banners ──────────────────────────────────────────────────────────────────
   sampleDataBanner: {
@@ -20,14 +20,14 @@ export const strings = {
     AS: "⚠ এম্বুলেন্স · হটস্পট · গাঁত: নমুনা তথ্য — চৰকাৰী তথ্যসমূহেৰে সলনি কৰক।",
   },
   googlePoweredNote: {
-    EN: "Service markers: Google Places",
-    HI: "सेवा मार्कर: Google Places",
-    AS: "সেৱা মাৰ্কাৰ: Google Places",
+    EN: "Service markers: OpenStreetMap (via responder registry)",
+    HI: "सेवा मार्कर: OpenStreetMap (रिस्पॉन्डर रजिस्ट्री के माध्यम से)",
+    AS: "সেৱা মাৰ্কাৰ: OpenStreetMap (ৰেস্পণ্ডাৰ পঞ্জীৰ জৰিয়তে)",
   },
   placesLoadError: {
-    EN: "Google Places unavailable — check GOOGLE_MAPS_SERVER_KEY",
-    HI: "Google Places अनुपलब्ध — GOOGLE_MAPS_SERVER_KEY जांचें",
-    AS: "Google Places অনুপলব্ধ — GOOGLE_MAPS_SERVER_KEY পৰীক্ষা কৰক",
+    EN: "Responder registry unavailable — check the Signals DPG service",
+    HI: "रिस्पॉन्डर रजिस्ट्री अनुपलब्ध — Signals DPG सेवा जांचें",
+    AS: "ৰেস্পণ্ডাৰ পঞ্জী অনুপলব্ধ — Signals DPG সেৱা পৰীক্ষা কৰক",
   },
 
   // ── Map tabs ─────────────────────────────────────────────────────────────────
@@ -172,15 +172,15 @@ export const strings = {
                       HI: "उपलब्ध बेड: अस्पताल क्षमता डेटा की प्रतीक्षा",
                       AS: "উপলব্ধ বিছনা: চিকিৎসালয়ৰ ক্ষমতাৰ তথ্যৰ অপেক্ষা" },
   matchRoutesOnMap: { EN: "Routes on map",              HI: "मानचित्र पर मार्ग",             AS: "মানচিত্ৰত পথ" },
-  matchFreeFlow:    { EN: "Est. drive time from facility, current traffic — vehicle leaving now. We do not track ambulances.",
-                      HI: "सुविधा से अनुमानित ड्राइव समय, वर्तमान ट्रैफ़िक — अभी निकलने वाला वाहन। हम एम्बुलेंस ट्रैक नहीं करते।",
-                      AS: "সুবিধাৰ পৰা আনুমানিক ড্ৰাইভ সময়, বৰ্তমান ট্ৰেফিক — এতিয়াই ওলোৱা বাহন। আমি এম্বুলেন্স ট্ৰেক নকৰো।" },
-  matchFreeFlowShort: { EN: "Current traffic · vehicle leaving now · we do not track ambulances",
-                         HI: "वर्तमान ट्रैफ़िक · अभी निकलने वाला वाहन · हम एम्बुलेंस ट्रैक नहीं करते",
-                         AS: "বৰ্তমান ট্ৰেফিক · এতিয়াই ওলোৱা বাহন · এম্বুলেন্স ট্ৰেক নকৰো" },
-  matchOsrmLoading: { EN: "Computing traffic-aware drive times (Routes API)…",
-                      HI: "ट्रैफ़िक-जागरूक ड्राइव समय की गणना हो रही है (Routes API)…",
-                      AS: "ট্ৰাফিক-সচেতন ড্ৰাইভ সময় গণনা কৰা হৈছে (Routes API)…" },
+  matchFreeFlow:    { EN: "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.",
+                      HI: "सुविधा से अनुमानित ड्राइव समय, सड़क-नेटवर्क अनुमान (लाइव ट्रैफ़िक नहीं) — अभी निकलने वाला वाहन। हम एम्बुलेंस ट्रैक नहीं करते।",
+                      AS: "সুবিধাৰ পৰা আনুমানিক ড্ৰাইভ সময়, পথ-নেটৱৰ্ক অনুমান (লাইভ ট্ৰাফিক নহয়) — এতিয়াই ওলোৱা বাহন। আমি এম্বুলেন্স ট্ৰেক নকৰো।" },
+  matchFreeFlowShort: { EN: "Road-network estimate, no live traffic · vehicle leaving now · we do not track ambulances",
+                         HI: "सड़क-नेटवर्क अनुमान, लाइव ट्रैफ़िक नहीं · अभी निकलने वाला वाहन · हम एम्बुलेंस ट्रैक नहीं करते",
+                         AS: "পথ-নেটৱৰ্ক অনুমান, লাইভ ট্ৰাফিক নহয় · এতিয়াই ওলোৱা বাহন · এম্বুলেন্স ট্ৰেক নকৰো" },
+  matchOsrmLoading: { EN: "Computing road-network drive times (OSRM)…",
+                      HI: "सड़क-नेटवर्क ड्राइव समय की गणना हो रही है (OSRM)…",
+                      AS: "পথ-নেটৱৰ্ক ড্ৰাইভ সময় গণনা কৰা হৈছে (OSRM)…" },
   matchIncidentAt:  { EN: "Incident location",  HI: "घटना स्थान",    AS: "ঘটনাৰ স্থান" },
   matchNearestPS:   { EN: "Nearest PS",         HI: "निकटतम थाना",   AS: "নিকটতম থানা" },
   matchNearestFire: { EN: "Nearest Fire Station", HI: "निकटतम अग्निशमन केंद्र", AS: "নিকটতম অগ্নিনিৰ্বাপক কেন্দ্ৰ" },
@@ -288,9 +288,9 @@ export const strings = {
   recordNotAvail: { EN: "Not reported",   HI: "रिपोर्ट नहीं",   AS: "প্ৰতিবেদন নাই" },
   recordNoneYet:  { EN: "Not yet available", HI: "अभी उपलब्ध नहीं", AS: "এতিয়ালৈকে উপলব্ধ নহয়" },
   recordSystemNotes: {
-    EN: "Generated by Transport Sahayak (Proof of Concept). Drive times are traffic-aware estimates from Google Routes API (vehicle leaving facility now) — not a tracked ETA. We do not track ambulances or police vehicles. Bed availability requires a live hospital capacity feed. Acknowledgement status is an open field filled by the production system. Field steps (crew movement, on-scene arrival) are not tracked — requires GPS-equipped vehicle infrastructure not yet deployed.",
-    HI: "Transport Sahayak (PoC) द्वारा उत्पन्न। ड्राइव समय Google Routes API से ट्रैफ़िक-जागरूक अनुमान हैं — ट्रैक किया हुआ ETA नहीं। बेड उपलब्धता के लिए लाइव हॉस्पिटल फीड आवश्यक है।",
-    AS: "Transport Sahayak (PoC)-ৰ দ্বাৰা সৃষ্টি। ড্ৰাইভ সময় Google Routes API-ৰ পৰা ট্ৰাফিক-সচেতন অনুমান — ট্ৰেক কৰা ETA নহয়। বিছনাৰ উপলব্ধতাৰ বাবে লাইভ চিকিৎসালয়ৰ তথ্য প্ৰয়োজন।",
+    EN: "Generated by Transport Sahayak (Proof of Concept). Drive times are road-network estimates from a self-hosted OSRM router over OpenStreetMap data (vehicle leaving facility now; no live traffic) — not a tracked ETA. We do not track ambulances or police vehicles. Bed availability requires a live hospital capacity feed. Acknowledgement status is an open field filled by the production system. Field steps (crew movement, on-scene arrival) are not tracked — requires GPS-equipped vehicle infrastructure not yet deployed.",
+    HI: "Transport Sahayak (PoC) द्वारा उत्पन्न। ड्राइव समय OpenStreetMap डेटा पर स्व-होस्टेड OSRM से सड़क-नेटवर्क अनुमान हैं (लाइव ट्रैफ़िक नहीं) — ट्रैक किया हुआ ETA नहीं। बेड उपलब्धता के लिए लाइव हॉस्पिटल फीड आवश्यक है।",
+    AS: "Transport Sahayak (PoC)-ৰ দ্বাৰা সৃষ্টি। ড্ৰাইভ সময় OpenStreetMap তথ্যৰ ওপৰত নিজা OSRM-ৰ পৰা পথ-নেটৱৰ্ক অনুমান (লাইভ ট্ৰাফিক নহয়) — ট্ৰেক কৰা ETA নহয়। বিছনাৰ উপলব্ধতাৰ বাবে লাইভ চিকিৎসালয়ৰ তথ্য প্ৰয়োজন।",
   },
 
   // ── Common ───────────────────────────────────────────────────────────────────
@@ -298,7 +298,7 @@ export const strings = {
   cancel:         { EN: "Cancel",         HI: "रद्द करें",        AS: "বাতিল কৰক" },
   loading:        { EN: "Loading…",       HI: "लोड हो रहा है…",  AS: "লোড হৈছে…" },
   tryAgain:       { EN: "Try Again",      HI: "पुनः प्रयास करें", AS: "পুনৰ চেষ্টা কৰক" },
-  freeFlow:       { EN: "current traffic", HI: "वर्तमान ट्रैफ़िक",  AS: "বৰ্তমান ট্ৰেফিক" },
+  freeFlow:       { EN: "road estimate, no live traffic", HI: "सड़क अनुमान, लाइव ट्रैफ़िक नहीं",  AS: "পথ অনুমান, লাইভ ট্ৰাফিক নহয়" },
   min:            { EN: "min",            HI: "मिनट",             AS: "মিনিট" },
   km:             { EN: "km",             HI: "किमी",             AS: "কিমি" },
   road:           { EN: "road",           HI: "सड़क",             AS: "পথ" },
@@ -313,9 +313,9 @@ export const strings = {
                          HI: "नमूना डेटा — आधिकारिक डेटासेट से बदलें।",
                          AS: "নমুনা তথ্য — চৰকাৰী তথ্যসমূহেৰে সলনি কৰক।" },
   routeEstimateDisclaimer: {
-    EN: "Est. drive time from facility, current traffic — vehicle leaving now. We do not track ambulances or police vehicles.",
-    HI: "सुविधा से अनुमानित ड्राइव समय, वर्तमान ट्रैफ़िक — अभी निकलने वाला वाहन। हम एम्बुलेंस या पुलिस वाहन ट्रैक नहीं करते।",
-    AS: "সুবিধাৰ পৰা আনুমানিক ড্ৰাইভ সময়, বৰ্তমান ট্ৰেফিক — এতিয়াই ওলোৱা বাহন। আমি এম্বুলেন্স বা পুলিছ বাহন ট্ৰেক নকৰো।",
+    EN: "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances or police vehicles.",
+    HI: "सुविधा से अनुमानित ड्राइव समय, सड़क-नेटवर्क अनुमान (लाइव ट्रैफ़िक नहीं) — अभी निकलने वाला वाहन। हम एम्बुलेंस या पुलिस वाहन ट्रैक नहीं करते।",
+    AS: "সুবিধাৰ পৰা আনুমানিক ড্ৰাইভ সময়, পথ-নেটৱৰ্ক অনুমান (লাইভ ট্ৰাফিক নহয়) — এতিয়াই ওলোৱা বাহন। আমি এম্বুলেন্স বা পুলিছ বাহন ট্ৰেক নকৰো।",
   },
 } as const;
 

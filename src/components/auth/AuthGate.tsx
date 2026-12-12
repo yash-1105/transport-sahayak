@@ -13,7 +13,7 @@ import OnboardingFlow from "@/components/auth/OnboardingFlow";
 // in OR has chosen to continue as a guest — so the map / responder fetches never
 // start behind the gate.
 //
-// Degraded mode: if Supabase isn't configured, there is NO gate — the app
+// Degraded mode: if the account service isn't configured, there is NO gate — the app
 // renders exactly as before (accounts are simply unavailable).
 export default function AuthGate({ children }: { children: React.ReactNode }) {
   const { showHindi } = useBilingual();
@@ -26,7 +26,7 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   const gateInitialTab = useAuthStore((s) => s.gateInitialTab);
   const pwaEntered = useAuthStore((s) => s.pwaEntered);
 
-  // No Supabase → never gate (accounts unavailable — app renders as-is, and no
+  // No account service → never gate (accounts unavailable — app renders as-is, and no
   // launch home either, preserving the unconfigured behaviour).
   if (!configured) return <>{children}</>;
 

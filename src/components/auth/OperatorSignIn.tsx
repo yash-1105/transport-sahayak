@@ -2,14 +2,15 @@
 import React, { useState } from "react";
 import { C } from "@/lib/design";
 import { Sheet, Field, TextInput, PrimaryButton, ErrorBanner } from "@/components/auth/ui";
-import { useAuthStore, isOperatorEmail } from "@/store/authStore";
+import { useAuthStore, isOperatorUser } from "@/store/authStore";
 import LanguageSwitcher from "@/components/LanguageSwitcher";
 
 // Compact, deliberately spare operator ("admin") sign-in — reached only via the
 // quiet corner entry on the gate. Visually distinct from the citizen form (navy
 // header strip, no bilingual flourish, NO "sign up" tab — operators can't
-// self-register). Uses the SAME store signIn as everyone else; operator status
-// is derived from the email allowlist, not granted here.
+// self-register). Uses the SAME store signIn as everyone else with door
+// "operator": the server checks the account's role BEFORE creating a session,
+// so operator status is never granted here.
 export default function OperatorSignIn({ onClose }: { onClose: () => void }) {
   const signIn = useAuthStore((s) => s.signIn);
   const signOut = useAuthStore((s) => s.signOut);
@@ -26,15 +27,11 @@ export default function OperatorSignIn({ onClose }: { onClose: () => void }) {
       setErr("Enter the operator email and password.");
       return;
     }
-    // The operator door only admits allowlisted emails. Checking BEFORE sign-in
-    // means a citizen's credentials never create a session here (and there is no
-    // flash of the app before we could sign them back out).
-    if (!isOperatorEmail(em)) {
-      setErr("This account is not authorised for operator access.");
-      return;
-    }
+    // The operator door only admits operator/admin ROLES — checked server-side
+    // BEFORE a session is created, so a citizen's credentials never create a
+    // session here (and there is no flash of the app).
     setBusy(true);
-    const res = await signIn(em, password);
+    const res = await signIn(em, password, "operator");
     if (res.error) {
       setBusy(false);
       setErr(res.error);
@@ -43,8 +40,8 @@ export default function OperatorSignIn({ onClose }: { onClose: () => void }) {
     // Defense-in-depth: if the session that actually landed is somehow not an
     // operator, sign it straight back out (belt-and-suspenders with the check
     // above).
-    const signedInEmail = useAuthStore.getState().user?.email ?? null;
-    if (signedInEmail && !isOperatorEmail(signedInEmail)) {
+    const landed = useAuthStore.getState().user;
+    if (landed && !isOperatorUser(landed)) {
       await signOut();
       setBusy(false);
       setErr("This account is not authorised for operator access.");

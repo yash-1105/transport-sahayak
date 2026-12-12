@@ -52,8 +52,8 @@ export function useAuthForm({ onSignedUp, onSignedIn, onTabChange, onBusyChange,
       setError("Enter your email and password.");
       return;
     }
-    if (tab === "signup" && password.length < 6) {
-      setError("Password is too weak — use at least 6 characters.");
+    if (tab === "signup" && password.length < 8) {
+      setError("Password is too weak — use at least 8 characters.");
       return;
     }
     setBusy(true);

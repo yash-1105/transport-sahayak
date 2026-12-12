@@ -72,6 +72,10 @@ def register(app) -> None:
         call_id = uuid.uuid4().hex[:8]
         set_call_id(call_id)  # every log line for this call (and its child tasks) is tagged
         await websocket.accept()
+        if not config.ws_token_ok(websocket.query_params.get("token")):
+            logger.warning("Exotel stream rejected: missing/invalid token")
+            await websocket.close(code=1008)
+            return
         # The IVR DTMF-selects the language BEFORE the stream connects (press 1 ->
         # en-IN, press 2 -> hi-IN); locale is FIXED for the call (stray mid-call dtmf
         # is ignored in the read loop). Exotel can carry that choice two ways: the URL
@@ -91,7 +95,7 @@ def register(app) -> None:
         logger.info("Exotel AgentStream on %s: locale=%r (from %s)", config.EXOTEL_WS_PATH, locale, source)
         session = make_exotel_session(locale, adapter)  # single locale->pipeline router
         try:
-            # The SAME pipeline the browser runs. All STT/Gemini/TTS failure
+            # The SAME pipeline the browser runs. All STT/LLM/TTS failure
             # handling lives inside run(); anything that still escapes is caught
             # here so the phone call is always torn down cleanly.
             await session.run()

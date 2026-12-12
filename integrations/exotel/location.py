@@ -28,7 +28,7 @@ MAX_ATTEMPTS = 3
 
 # Devanagari place cues. Their presence marks a caller utterance as a LOCATION
 # statement, so the opportunistic backstop never geocodes a bare accident
-# description ("दो कारें टकराईं") -- which Google Places would happily resolve to
+# description ("दो कारें टकराईं") -- which a geocoder would happily resolve to
 # some unrelated business (verified live: it returns a random unrelated shop for that text).
 _HI_LOCATION_CUES = (
     "नगर", "सेक्टर", "रोड", "मार्ग", "चौक", "बाज़ार", "बाजार", "मार्केट", "हाईवे",
@@ -51,7 +51,7 @@ def looks_like_location(text: str) -> bool:
 
 
 def label_verifies(query: str, label: str) -> bool:
-    """Guard against Google Places returning SOME business for a non-place query.
+    """Guard against the geocoder returning SOME place for a non-place query.
     If the query has Latin tokens, require at least one to appear in the geocoded
     label ('ambulance please' -> 'Max Hospital' is rejected). A Devanagari-cue-only
     query (no Latin tokens) is trusted -- the cue already marked it a place and the

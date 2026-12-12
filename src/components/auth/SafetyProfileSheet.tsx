@@ -2,7 +2,6 @@
 import React, { useEffect, useState } from "react";
 import { C } from "@/lib/design";
 import { useAuthStore } from "@/store/authStore";
-import { supabaseBrowser } from "@/lib/supabaseBrowser";
 import type { ProfileRow } from "@/lib/database.types";
 import {
   Sheet, Field, TextInput, TextArea, Select, CheckboxRow, PrimaryButton,
@@ -47,14 +46,18 @@ export default function SafetyProfileSheet({ showHindi, onClose }: { showHindi: 
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      if (!supabaseBrowser || !user) { setLoading(false); return; }
-      const { data, error } = await supabaseBrowser
-        .from("profiles")
-        .select("*")
-        .eq("id", user.id)
-        .maybeSingle();
+      if (!user) { setLoading(false); return; }
+      let data: ProfileRow | null = null;
+      let failed = false;
+      try {
+        const res = await fetch("/api/profile", { cache: "no-store", credentials: "same-origin" });
+        if (!res.ok) failed = true;
+        else data = ((await res.json()) as { profile: ProfileRow | null }).profile;
+      } catch {
+        failed = true;
+      }
       if (cancelled) return;
-      if (error) setError("Could not load your profile — you can still fill it in and save.");
+      if (failed) setError("Could not load your profile — you can still fill it in and save.");
       if (data) {
         setForm({
           full_name: s(data.full_name), phone: s(data.phone), blood_group: s(data.blood_group),
@@ -77,16 +80,26 @@ export default function SafetyProfileSheet({ showHindi, onClose }: { showHindi: 
   }, [user]);
 
   async function save() {
-    if (!supabaseBrowser || !user) return;
+    if (!user) return;
     setSaving(true);
     setError(null);
     // Empty date must be sent as null, not "" (date column rejects "").
     const dob = form.date_of_birth ? form.date_of_birth : null;
-    const { error } = await supabaseBrowser
-      .from("profiles")
-      .upsert({ id: user.id, ...form, date_of_birth: dob, updated_at: new Date().toISOString() }, { onConflict: "id" });
+    // Owner-scoped server-side (the row id is the session's user, never ours).
+    let error: string | null = null;
+    try {
+      const res = await fetch("/api/profile", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ ...form, date_of_birth: dob }),
+      });
+      if (!res.ok) error = String(((await res.json().catch(() => ({}))) as { error?: string }).error ?? "Could not save your profile.");
+    } catch {
+      error = "Network error — please try again.";
+    }
     setSaving(false);
-    if (error) { setError(error.message); return; }
+    if (error) { setError(error); return; }
     setSaved(true);
   }
 

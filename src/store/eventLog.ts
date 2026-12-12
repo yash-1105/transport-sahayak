@@ -106,7 +106,7 @@ export const useEventLog = create<EventLogState>((set) => ({
             roadDistanceKm,
             roadDurationMin,
             disclaimer:
-              "Est. drive time from facility, current traffic — vehicle leaving now. We do not track ambulances.",
+              "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.",
           },
         } satisfies EventLogEntry,
       ],

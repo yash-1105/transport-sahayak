@@ -104,7 +104,7 @@ export function generateReasoning(
 ): string {
   const dist =
     roadKm !== null
-      ? `${roadKm.toFixed(1)} km by road (~${Math.round(roadMin!)} min, current traffic)`
+      ? `${roadKm.toFixed(1)} km by road (~${Math.round(roadMin!)} min, road-network estimate, no live traffic)`
       : `${straightKm.toFixed(1)} km straight-line`;
 
   const parts: string[] = [];

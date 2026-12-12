@@ -9,7 +9,7 @@
 // never un-sends a notification already logged.
 
 import { useEffect, useMemo, useState } from "react";
-import { APIProvider, Map, AdvancedMarker, useMap } from "@vis.gl/react-google-maps";
+import { MapProvider, Map, AdvancedMarker, LatLngBounds, useMap } from "@/components/map/maplibre";
 import { C, RADIUS } from "@/lib/design";
 import type { DbAccident } from "@/lib/types";
 import type { AmbiguityCluster } from "@/lib/ambiguity";
@@ -61,11 +61,11 @@ function FitBounds({ members }: { members: DbAccident[] }) {
       map.setZoom(16);
       return;
     }
-    const bounds = new google.maps.LatLngBounds();
+    const bounds = new LatLngBounds();
     for (const m of members) bounds.extend({ lat: m.lat, lng: m.lng });
     map.fitBounds(bounds, 64);
     // Pins are within ~700 m by construction — don't over-zoom a tight cluster.
-    const once = google.maps.event.addListenerOnce(map, "idle", () => {
+    const once = map.addListenerOnce("idle", () => {
       if ((map.getZoom() ?? 0) > 17) map.setZoom(17);
     });
     return () => once.remove();
@@ -138,7 +138,6 @@ export default function AmbiguityCompareModal({
   showHindi: boolean;
   onClose: () => void;
 }) {
-  const browserKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY ?? "";
   const members = cluster.members;
 
   // Fetch the linked voice call (transcript) for each DISPATCHER report.
@@ -191,9 +190,9 @@ export default function AmbiguityCompareModal({
 
         <div style={{ overflowY: "auto" }}>
           {/* shared pin map — same spot or not? */}
-          {browserKey && members.every((m) => typeof m.lat === "number" && typeof m.lng === "number") && (
+          {members.every((m) => typeof m.lat === "number" && typeof m.lng === "number") && (
             <div style={{ height: 200, position: "relative", borderBottom: `1px solid ${C.hairline}` }}>
-              <APIProvider apiKey={browserKey}>
+              <MapProvider>
                 <Map mapId="DEMO_MAP_ID" defaultCenter={{ lat: members[0].lat, lng: members[0].lng }} defaultZoom={15} gestureHandling="greedy" disableDefaultUI className="absolute inset-0 w-full h-full">
                   <FitBounds members={members} />
                   {members.map((m, i) => (
@@ -202,7 +201,7 @@ export default function AmbiguityCompareModal({
                     </AdvancedMarker>
                   ))}
                 </Map>
-              </APIProvider>
+              </MapProvider>
             </div>
           )}
 

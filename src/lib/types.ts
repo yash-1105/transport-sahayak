@@ -226,8 +226,8 @@ export interface RankedHospital {
   hospital: HospitalCandidate;
   rank: 1 | 2 | 3;
   straightLineKm: number;
-  roadDistanceKm: number | null;  // from Routes API — null until fetched
-  roadDurationMin: number | null; // from Routes API, traffic-aware — null until fetched
+  roadDistanceKm: number | null;  // from the routing provider (OSRM) — null until fetched
+  roadDurationMin: number | null; // from the routing provider (OSRM road-network estimate, no live traffic) — null until fetched
   matchScore: number;
   specialtyMatches: string[];
   routeCoords: [number, number][] | null; // [lat, lng] pairs
@@ -300,7 +300,7 @@ export interface DispatchRecord {
   entityId: string;
   entityName: string;
   status: DispatchStatus; // Always NOTIFIED — we record the send, not the outcome
-  routePlanningEstimateKm: number | null; // Routes API traffic-aware estimate, NOT ETA
+  routePlanningEstimateKm: number | null; // routing-provider road-network estimate, NOT ETA
   messageText: string; // Exact text of the notification that was sent
 }
 
@@ -322,7 +322,7 @@ export interface RouteEstimatedPayload {
   entityType: "HOSPITAL" | "POLICE" | "FIRE" | "TOWING" | "AMBULANCE";
   roadDistanceKm: number;
   roadDurationMin: number;
-  disclaimer: "Est. drive time from facility, current traffic — vehicle leaving now. We do not track ambulances.";
+  disclaimer: "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.";
 }
 
 export interface UserReportedPothole {
@@ -335,7 +335,7 @@ export interface UserReportedPothole {
   description?: string;
 }
 
-// Row shape for user-reported accidents in Supabase
+// Row shape for user-reported accidents (PostgreSQL reported_accidents)
 export interface DbAccident {
   id: string;
   lat: number;
@@ -353,7 +353,7 @@ export interface DbAccident {
   review_status?: "open" | "ignored" | "kept" | null;
 }
 
-// Row shape returned from Supabase (snake_case matches DB column names)
+// Row shape returned by /api/potholes (snake_case matches DB column names)
 export interface DbPothole {
   id: string;
   lat: number;

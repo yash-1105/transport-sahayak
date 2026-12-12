@@ -236,7 +236,7 @@ export function generateCandidateReasoning(
 ): string {
   const distText =
     roadKm !== null && roadMin !== null
-      ? `${roadKm.toFixed(1)} km by road (~${Math.round(roadMin)} min, current traffic)`
+      ? `${roadKm.toFixed(1)} km by road (~${Math.round(roadMin)} min, road-network estimate, no live traffic)`
       : `${straightKm.toFixed(1)} km straight-line`;
 
   const parts: string[] = [];
@@ -244,7 +244,7 @@ export function generateCandidateReasoning(
   if (h.capabilitySource === "unverified") {
     parts.push(
       rank === 1
-        ? `Nearest option at ${distText}. ⚠ Capability unverified — no trauma or specialty data from Google Places.`
+        ? `Nearest option at ${distText}. ⚠ Capability unverified — no trauma or specialty data from OpenStreetMap.`
         : `Option at ${distText}. ⚠ Capability unverified — no trauma or specialty data.`
     );
     return parts.join(" ");

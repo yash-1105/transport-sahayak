@@ -1,12 +1,12 @@
 "use client";
 import { create } from "zustand";
-import type { Session, User } from "@supabase/supabase-js";
-import { supabaseBrowser } from "@/lib/supabaseBrowser";
 
-// Phase-1 auth state. Mirrors the localeStore Zustand pattern: a plain store,
-// hydrated once at module load. Auth is CLIENT-ONLY (browser Supabase client +
-// RLS) — there is no server session, no middleware. With email confirmation
-// disabled for the prototype, signUp returns a live session immediately.
+// Auth state. Mirrors the localeStore Zustand pattern: a plain store, hydrated
+// once at module load. Self-hosted (2026-12): authentication is BACKEND-MANAGED
+// — /api/auth/* (scrypt-hashed passwords in PostgreSQL, HttpOnly session
+// cookie, server-side sessions); this store only mirrors the result. Like the
+// former prototype setup (email confirmation disabled), signUp returns a live
+// session immediately.
 //
 // The app is fronted by a full-screen AuthGate (src/components/auth/AuthGate):
 // a user must sign in, OR continue as a GUEST, before the app mounts. Guest is
@@ -27,12 +27,22 @@ interface AuthResult {
   needsEmailConfirm?: boolean;
 }
 
+// The signed-in user as returned by /api/auth/* — the same id / email /
+// user_metadata.full_name fields the UI used before, plus the SERVER-derived
+// role (never settable from the client).
+export type UserRole = "citizen" | "operator" | "admin";
+export interface User {
+  id: string;
+  email: string;
+  role: UserRole;
+  user_metadata: { full_name?: string };
+}
+
 interface AuthState {
   user: User | null;
-  session: Session | null;
   loading: boolean; // initial session hydration in flight
   ready: boolean; // hydration finished at least once
-  configured: boolean; // Supabase env keys present
+  configured: boolean; // account service available on this deployment
   isGuest: boolean; // client-only emergency bypass of the gate
   needsOnboarding: boolean; // post-signup guided flow is active
   gateInitialTab: "signup" | "signin"; // which tab the full-screen gate opens on
@@ -49,7 +59,7 @@ interface AuthState {
   launchVoiceLocale: "en-IN" | "hi-IN" | "as-IN" | null;
   pwaEntered: boolean;
   signUp: (email: string, password: string, meta?: SignUpMeta) => Promise<AuthResult>;
-  signIn: (email: string, password: string) => Promise<AuthResult>;
+  signIn: (email: string, password: string, door?: "operator" | "admin") => Promise<AuthResult>;
   signOut: () => Promise<void>;
   continueAsGuest: () => void;
   exitGuest: (tab?: "signup" | "signin") => void;
@@ -67,61 +77,39 @@ function getInitialGuest(): boolean {
   return sessionStorage.getItem(GUEST_KEY) === "1";
 }
 
-// ── Operator allowlist ────────────────────────────────────────────────────────
-// The operator ("admin") is a real Supabase account whose email is on this
-// hardcoded allowlist. isOperator is DERIVED from the signed-in user's email —
-// never a settable flag — so it can't be granted by signing up, and the
-// operator's PASSWORD lives only in Supabase (never in this bundle). The
-// allowlisted email is not a secret. Override via NEXT_PUBLIC_OPERATOR_EMAILS
-// (comma-separated).
-const OPERATOR_EMAILS = (process.env.NEXT_PUBLIC_OPERATOR_EMAILS ?? "yashsingh1105@gmail.com")
-  .split(",")
-  .map((e) => e.trim().toLowerCase())
-  .filter(Boolean);
-
-// ── Administrator allowlist (super-role above operator) ───────────────────────
-// Same model as operators (derived from the email, never settable, password in
-// Supabase only, can't self-register). An Administrator is a SUPER-role:
-// isAdmin ⇒ also treated as an operator (sees everything operators see) plus the
-// admin-only oversight. Override via NEXT_PUBLIC_ADMIN_EMAILS (comma-separated).
-const ADMIN_EMAILS = (process.env.NEXT_PUBLIC_ADMIN_EMAILS ?? "admin@gmail.com")
-  .split(",")
-  .map((e) => e.trim().toLowerCase())
-  .filter(Boolean);
-
-export function isAdminEmail(email?: string | null): boolean {
-  return !!email && ADMIN_EMAILS.includes(email.trim().toLowerCase());
+// ── Roles ─────────────────────────────────────────────────────────────────────
+// Operator / administrator status is a SERVER-SIDE role on the account
+// (app_users.role), granted only by scripts/create-user.mjs run by a server
+// administrator — never by signing up, never settable from the browser, and
+// every operator-only API re-checks it server-side. An Administrator is a
+// SUPER-role: admin ⇒ also an operator plus the admin-only oversight.
+export function isAdminUser(user?: Pick<User, "role"> | null): boolean {
+  return user?.role === "admin";
+}
+export function isOperatorUser(user?: Pick<User, "role"> | null): boolean {
+  return user?.role === "operator" || user?.role === "admin";
 }
 
-// Operator access is granted to operators AND administrators (admin ⊇ operator),
-// so every operator-gated surface is also available to an admin.
-export function isOperatorEmail(email?: string | null): boolean {
-  if (!email) return false;
-  const e = email.trim().toLowerCase();
-  return OPERATOR_EMAILS.includes(e) || ADMIN_EMAILS.includes(e);
-}
-
-// Map Supabase's auth error messages to short, friendly inline copy.
-function friendlyAuthError(message: string): string {
-  const m = message.toLowerCase();
-  if (m.includes("already registered") || m.includes("already been registered"))
-    return "That email is already registered — try signing in instead.";
-  if (m.includes("invalid login")) return "Incorrect email or password.";
-  if (m.includes("password should be") || m.includes("password"))
-    return "Password is too weak — use at least 6 characters.";
-  if (m.includes("unable to validate email") || m.includes("invalid email"))
-    return "That doesn't look like a valid email address.";
-  if (m.includes("email not confirmed"))
-    return "This email hasn't been confirmed yet.";
-  return message;
+async function postAuth(path: string, body: unknown): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(body ?? {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    return { ok: false, status: 0, data: { error: "Network error — please check your connection and try again." } };
+  }
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
-  session: null,
   loading: true,
   ready: false,
-  configured: !!supabaseBrowser,
+  configured: true,
   isGuest: getInitialGuest(),
   needsOnboarding: false,
   gateInitialTab: "signup",
@@ -130,41 +118,17 @@ export const useAuthStore = create<AuthState>((set) => ({
   pwaEntered: false,
 
   async signUp(email, password, meta) {
-    if (!supabaseBrowser) return { error: "Accounts are not configured on this deployment." };
-    const { data, error } = await supabaseBrowser.auth.signUp({
-      email: email.trim(),
-      password,
-      options: { data: meta?.fullName ? { full_name: meta.fullName } : undefined },
-    });
-    if (error) return { error: friendlyAuthError(error.message) };
-
-    // With confirmation OFF, a session is returned immediately. Seed a profile
-    // shell so the user always has a row to fill in (upsert is idempotent, so a
-    // later profile save just updates it). If confirmation is still ON, there is
-    // no session yet and RLS would reject the insert — skip and flag it.
-    if (data.session && data.user) {
-      await supabaseBrowser
-        .from("profiles")
-        .upsert(
-          {
-            id: data.user.id,
-            full_name: meta?.fullName ?? null,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "id" }
-        );
-      return { error: null };
-    }
-    return { error: null, needsEmailConfirm: true };
+    const r = await postAuth("/api/auth/signup", { email: email.trim(), password, fullName: meta?.fullName });
+    if (!r.ok) return { error: String(r.data.error ?? "Could not create the account — please try again.") };
+    // The server seeds the profiles shell row and sets the session cookie.
+    applyUser(r.data.user as User);
+    return { error: null };
   },
 
-  async signIn(email, password) {
-    if (!supabaseBrowser) return { error: "Accounts are not configured on this deployment." };
-    const { error } = await supabaseBrowser.auth.signInWithPassword({
-      email: email.trim(),
-      password,
-    });
-    if (error) return { error: friendlyAuthError(error.message) };
+  async signIn(email, password, door) {
+    const r = await postAuth("/api/auth/signin", { email: email.trim(), password, door });
+    if (!r.ok) return { error: String(r.data.error ?? "Incorrect email or password.") };
+    applyUser(r.data.user as User);
     return { error: null };
   },
 
@@ -175,8 +139,8 @@ export const useAuthStore = create<AuthState>((set) => ({
     // Also drop the PWA launch state so signing out returns to the home screen
     // (in a browser these are inert — pwaEntered is only ever set in standalone).
     set({ isGuest: false, needsOnboarding: false, pwaEntered: false, launchIntent: null, launchVoiceLocale: null });
-    if (!supabaseBrowser) return;
-    await supabaseBrowser.auth.signOut();
+    await postAuth("/api/auth/signout", {});
+    useAuthStore.setState({ user: null });
   },
 
   continueAsGuest() {
@@ -217,36 +181,39 @@ export const useAuthStore = create<AuthState>((set) => ({
 }));
 
 // ── Hydrate once at module load (browser only) ────────────────────────────────
-// getSession() restores a persisted session; onAuthStateChange keeps the store
-// in sync for sign-in / sign-out / token refresh for the life of the tab. A real
-// session always supersedes guest mode (clear the flag + its sessionStorage key).
-function applySession(session: Session | null) {
-  if (session && typeof window !== "undefined") sessionStorage.removeItem(GUEST_KEY);
+// /api/auth/session restores the cookie-backed session. A real session always
+// supersedes guest mode (clear the flag + its sessionStorage key).
+function applyUser(user: User | null) {
+  if (user && typeof window !== "undefined") sessionStorage.removeItem(GUEST_KEY);
   useAuthStore.setState({
-    session,
-    user: session?.user ?? null,
+    user,
     loading: false,
     ready: true,
-    ...(session ? { isGuest: false } : null),
+    ...(user ? { isGuest: false } : null),
   });
 }
 
-if (supabaseBrowser) {
-  supabaseBrowser.auth.getSession().then(({ data }) => applySession(data.session));
-  supabaseBrowser.auth.onAuthStateChange((_event, session) => applySession(session));
+if (typeof window !== "undefined") {
+  fetch("/api/auth/session", { credentials: "same-origin", cache: "no-store" })
+    .then((r) => r.json())
+    .then((d: { configured?: boolean; user?: User | null }) => {
+      if (d.configured === false) useAuthStore.setState({ configured: false });
+      applyUser(d.user ?? null);
+    })
+    .catch(() => applyUser(null));
 } else {
   useAuthStore.setState({ loading: false, ready: true });
 }
 
-// Derived operator flag — true for a signed-in Supabase user whose email is on
-// the operator OR admin allowlist (admin ⊇ operator). Never settable; no signup
-// path can produce it.
+// Derived operator flag — true for a signed-in user whose SERVER-assigned role
+// is operator or admin (admin ⊇ operator). Never settable; no signup path can
+// produce it. UI visibility only — operator APIs enforce the role server-side.
 export function useIsOperator(): boolean {
-  return useAuthStore((s) => isOperatorEmail(s.user?.email));
+  return useAuthStore((s) => isOperatorUser(s.user));
 }
 
 // Derived administrator (super-role) flag — admin-only oversight on top of the
 // operator surfaces. Same derivation guarantees as useIsOperator.
 export function useIsAdmin(): boolean {
-  return useAuthStore((s) => isAdminEmail(s.user?.email));
+  return useAuthStore((s) => isAdminUser(s.user));
 }

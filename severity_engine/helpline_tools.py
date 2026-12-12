@@ -1,8 +1,8 @@
 """Reusable multi-intent helpline tools — facility lookup, curated-KB info, and
 complaint logging — for a general highway-helpline assistant.
 
-Language-agnostic and self-contained: `HELPLINE_TOOL_DECLARATIONS` are the Gemini
-function schemas, and `HelplineToolsMixin` provides the handlers. A dispatcher
+Language-agnostic and self-contained: `HELPLINE_TOOL_DECLARATIONS` are the
+function schemas (converted to OpenAI tools by llm_reasoning.tools_to_openai), and `HelplineToolsMixin` provides the handlers. A dispatcher
 session mixes this in (`class X(HelplineToolsMixin, DispatcherSession)`) and gets
 three extra tools on top of the accident tools. Wired into the HINDI dispatcher
 today; English (`dispatcher_live.py`) does NOT import or inherit any of this, so
@@ -191,9 +191,15 @@ class HelplineToolsMixin:
             "note_en": entry.get("note_en", ""),
             "source": entry["source"],
             "instruction": (
-                "Speak ONLY the facts in answer_hi (rephrased naturally, in your own warm spoken Hindi) "
-                "plus the caution in note_hi. Do not add any amount, date, eligibility or legal claim "
-                "that is not here."
+                (
+                    "Speak ONLY the facts in answer_en (rephrased naturally, in your own warm spoken English) "
+                    "plus the caution in note_en. Do not add any amount, date, eligibility or legal claim "
+                    "that is not here."
+                ) if getattr(getattr(self, "state", None), "language", "") == "en-IN" else (
+                    "Speak ONLY the facts in answer_hi (rephrased naturally, in your own warm spoken Hindi) "
+                    "plus the caution in note_hi. Do not add any amount, date, eligibility or legal claim "
+                    "that is not here."
+                )
             ),
         }
 

@@ -1,5 +1,5 @@
 // Legacy severity endpoint — kept for backwards compatibility.
-// New code should use /api/assess instead. This route uses Gemini with a rule-based fallback.
+// New code should use /api/assess instead. This route is rule-based only.
 
 import { NextRequest, NextResponse } from "next/server";
 import type { SeverityLevel } from "@/lib/types";
@@ -12,7 +12,7 @@ interface SeverityRequest {
 
 interface SeverityResponse {
   severity: SeverityLevel;
-  source: "AI" | "RULE_BASED";
+  source: "RULE_BASED";
   reasoning: string;
 }
 
@@ -32,51 +32,11 @@ function ruleBased(req: SeverityRequest): SeverityResponse {
   };
 }
 
+// Self-hosted migration (2026-12): the former Gemini path let an LLM decide the
+// severity level outright, which contradicts the rule-first design (an LLM must
+// never override deterministic severity rules). This legacy route is now
+// rule-based only; the live UI uses /api/assess (Python rule-first engine).
 export async function POST(req: NextRequest) {
   const body: SeverityRequest = await req.json();
-
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return NextResponse.json(ruleBased(body));
-  }
-
-  try {
-    const { GoogleGenerativeAI } = await import("@google/generative-ai");
-    const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
-
-    const response = await model.generateContent({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: `You are a road accident severity classifier for the Guwahati Metropolitan Area, Assam.
-Classify the accident severity as one of: CRITICAL, SERIOUS, MINOR, or UNKNOWN.
-
-Respond with JSON only, no prose:
-{"severity": "<LEVEL>", "reasoning": "<one sentence>"}
-
-Accident details:
-- Vehicles involved: ${body.vehiclesInvolved}
-- Estimated casualties: ${body.estimatedCasualties}
-- Description: ${body.description}`,
-            },
-          ],
-        },
-      ],
-      generationConfig: { maxOutputTokens: 256 },
-    });
-
-    const text = response.response.text().replace(/^```(?:json)?\s*/im, "").replace(/\s*```\s*$/m, "").trim();
-    const parsed = JSON.parse(text) as { severity: SeverityLevel; reasoning: string };
-
-    return NextResponse.json({
-      severity: parsed.severity,
-      source: "AI",
-      reasoning: parsed.reasoning,
-    } satisfies SeverityResponse);
-  } catch {
-    return NextResponse.json(ruleBased(body));
-  }
+  return NextResponse.json(ruleBased(body));
 }

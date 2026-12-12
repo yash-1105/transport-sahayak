@@ -27,7 +27,7 @@ export default function AuthControl() {
   const [overlay, setOverlay] = useState<Overlay>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
-  // If Supabase isn't configured, don't render an auth affordance at all — the
+  // If the account service isn't configured, don't render an auth affordance at all — the
   // rest of the app is unaffected.
   if (!configured) return null;
 

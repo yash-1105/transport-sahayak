@@ -1,0 +1,319 @@
+# Transport Sahayak — self-hosted stack (independent Compose project).
+#
+# Run ONLY through deploy/ts.sh (it injects the secret env files that live
+# outside the repo, mode 0600, under ~/.config/transport-sahayak/):
+#     deploy/ts.sh up -d            # build + start everything
+#     deploy/ts.sh ps               # status / health
+#
+# Isolation from the other stacks on this host (Marine Analytics on :8090,
+# mypoc, …): its own project name, its own networks, its own named volumes,
+# its own credentials, and every container is resource-limited. Only the nginx
+# proxy publishes a port, and only on 127.0.0.1 — databases, Redis, Signals,
+# OSRM and Nominatim are reachable solely on the internal network.
+name: transport-sahayak
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-common: &common
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+
+networks:
+  # Outbound-capable network for the services that must reach Novita/Sarvam
+  # (backend), and for the proxy → app hops.
+  edge:
+    name: transport-sahayak-edge
+  # No route to the internet: data stores and internal map services.
+  internal:
+    name: transport-sahayak-internal
+    internal: true
+
+volumes:
+  app-db:
+    name: transport-sahayak-app-db
+  signals-db:
+    name: transport-sahayak-signals-db
+  signals-redis:
+    name: transport-sahayak-signals-redis
+  nominatim-db:
+    name: transport-sahayak-nominatim-db
+
+services:
+  # ── Reverse proxy (the only published port) ────────────────────────────────
+  proxy:
+    <<: *common
+    image: nginx:1.27-alpine
+    container_name: ts-proxy
+    depends_on:
+      web:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    ports:
+      - "${TS_BIND_ADDR:-127.0.0.1}:${TS_HTTP_PORT:-8091}:80"
+    volumes:
+      - ./nginx:/etc/nginx/conf.d:ro
+      - ./map/style.json:/srv/map/style.json:ro
+      - ${TS_DATA_DIR}/tiles:/srv/map/tiles:ro
+      - ${TS_DATA_DIR}/map-static/fonts:/srv/map/fonts:ro
+      - ${TS_DATA_DIR}/map-static/sprites:/srv/map/sprites:ro
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 128M }
+
+  # ── Next.js frontend + server routes ───────────────────────────────────────
+  web:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    image: transport-sahayak-web:${GIT_COMMIT:-local}
+    container_name: ts-web
+    env_file:
+      - ./config/web.env
+    environment:
+      DATABASE_URL: postgres://transport_sahayak:${APP_DB_PASSWORD}@app-db:5432/transport_sahayak
+      SESSION_SECRET: ${SESSION_SECRET}
+      WS_TICKET_SECRET: ${WS_TICKET_SECRET}
+      BACKEND_INTERNAL_TOKEN: ${BACKEND_INTERNAL_TOKEN}
+      SIGNALS_API_KEY: ${SIGNALS_API_KEY:-}
+      SIGNALS_AGG_ORG_ID: ${SIGNALS_AGG_ORG_ID:-}
+      SIGNALS_REGISTRY_API_KEY: ${SIGNALS_REGISTRY_API_KEY:-}
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    volumes:
+      - ${TS_DATA_DIR}/osm-pois:/data/osm-pois:ro
+    depends_on:
+      app-db:
+        condition: service_healthy
+    networks: [edge, internal]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 768M }
+
+  # ── FastAPI: voice/chat dispatchers, STT, severity engine, Exotel ─────────
+  backend:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: deploy/backend.Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    image: transport-sahayak-backend:${GIT_COMMIT:-local}
+    container_name: ts-backend
+    env_file:
+      - ./config/backend.env
+    environment:
+      NOVITA_API_KEY: ${NOVITA_API_KEY}
+      NOVITA_BASE_URL: ${NOVITA_BASE_URL:-https://api.novita.ai/openai}
+      SARVAM_API_KEY: ${SARVAM_API_KEY}
+      SARVAM_STT_MODEL: ${SARVAM_STT_MODEL:-saaras:v3}
+      SARVAM_TTS_MODEL: ${SARVAM_TTS_MODEL:-bulbul:v3}
+      WS_TICKET_SECRET: ${WS_TICKET_SECRET}
+      BACKEND_INTERNAL_TOKEN: ${BACKEND_INTERNAL_TOKEN}
+      EXOTEL_WS_TOKEN: ${EXOTEL_WS_TOKEN}
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    networks: [edge, internal]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 6s
+      start_period: 40s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "1.50", memory: 1536M }
+
+  # ── Application PostgreSQL (accounts, reports, analytics) ──────────────────
+  app-db:
+    <<: *common
+    image: postgres:16-alpine
+    container_name: ts-app-db
+    environment:
+      POSTGRES_USER: transport_sahayak
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD}
+      POSTGRES_DB: transport_sahayak
+    volumes:
+      - app-db:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transport_sahayak -d transport_sahayak"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 512M }
+
+  # ── Signals DPG (pinned upstream build, see deploy/signals/) ───────────────
+  signals-db:
+    <<: *common
+    image: postgres:17-alpine
+    container_name: ts-signals-db
+    environment:
+      POSTGRES_USER: signals
+      POSTGRES_PASSWORD: ${SIGNALS_DB_PASSWORD}
+      POSTGRES_DB: signals
+    volumes:
+      - signals-db:/var/lib/postgresql/data
+      - ./signals/initdb:/docker-entrypoint-initdb.d:ro
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U signals -d signals"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 768M }
+
+  signals-redis:
+    <<: *common
+    image: redis:7.2-alpine
+    container_name: ts-signals-redis
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --appendfsync everysec --save "" --maxmemory 128mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+    environment:
+      REDIS_PASSWORD: ${SIGNALS_REDIS_PASSWORD}
+    volumes:
+      - signals-redis:/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 192M }
+
+  # One-shot schema apply: the pinned upstream's idempotent bundle of its SQL
+  # scripts (auth + metrics + pii + items + actions — what `db:push` +
+  # `db:init` create). Re-runs harmlessly on every `up`.
+  signals-migrate:
+    <<: *common
+    restart: "no"
+    image: postgres:17-alpine
+    container_name: ts-signals-migrate
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-h", "signals-db", "-U", "signals", "-d", "signals", "-f", "/schema/schema.sql"]
+    environment:
+      PGPASSWORD: ${SIGNALS_DB_PASSWORD}
+    volumes:
+      - ${SIGNALS_DPG_DIR}/apps/api/db/postgres/schema.sql:/schema/schema.sql:ro
+    depends_on:
+      signals-db:
+        condition: service_healthy
+    networks: [internal]
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 256M }
+
+  signals-api:
+    <<: *common
+    build:
+      context: ${SIGNALS_DPG_DIR}
+      dockerfile: apps/api/Dockerfile
+    image: transport-sahayak-signals-api:${SIGNALS_DPG_COMMIT:-pinned}
+    container_name: ts-signals-api
+    env_file:
+      - ./config/signals.env
+    environment:
+      POSTGRES_USER: signals
+      POSTGRES_PASSWORD: ${SIGNALS_DB_PASSWORD}
+      POSTGRES_DB: signals
+      POSTGRES_HOST: signals-db
+      DATABASE_PORT: "5432"
+      POSTGRES_URL: postgres://signals:${SIGNALS_DB_PASSWORD}@signals-db:5432/signals
+      REDIS_HOST: signals-redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${SIGNALS_REDIS_PASSWORD}
+      REDIS_URL: redis://:${SIGNALS_REDIS_PASSWORD}@signals-redis:6379
+      AUTH_SECRET: ${SIGNALS_AUTH_SECRET}
+      SIGNALS_PII_KEY: ${SIGNALS_PII_KEY}
+    volumes:
+      - ../signals/road_safety.network.json:/app/network/road_safety.network.json:ro
+    depends_on:
+      signals-migrate:
+        condition: service_completed_successfully
+      signals-redis:
+        condition: service_healthy
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:2742/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 768M }
+
+  # ── Self-hosted OSM routing (OSRM, car profile, NE-India extract) ──────────
+  osrm:
+    <<: *common
+    image: osrm/osrm-backend:v5.25.0
+    container_name: ts-osrm
+    command: ["osrm-routed", "--algorithm", "mld", "--max-table-size", "200", "/data/region.osrm"]
+    volumes:
+      - ${TS_DATA_DIR}/osrm:/data:ro
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5000 && printf 'GET /nearest/v1/driving/91.7362,26.1445 HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"code\":\"Ok\"' <&3"]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 1024M }
+
+  # ── Self-hosted geocoder (Nominatim, NE-India extract) ─────────────────────
+  nominatim:
+    <<: *common
+    image: mediagis/nominatim:5.1
+    container_name: ts-nominatim
+    shm_size: 1g
+    # NO flatnode volume: for a regional extract osm2pgsql's flatnode file is
+    # sized by the GLOBAL max node id (~100 GB) — it filled the shared disk once.
+    environment:
+      PBF_PATH: /osm/region.osm.pbf
+      NOMINATIM_PASSWORD: ${NOMINATIM_PASSWORD}
+      THREADS: "2"
+      IMPORT_STYLE: full
+      IMPORT_WIKIPEDIA: "false"
+      FREEZE: "true"
+      REVERSE_ONLY: "false"
+    volumes:
+      - ${TS_DATA_DIR}/osm:/osm:ro
+      - nominatim-db:/var/lib/postgresql/16/main
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://127.0.0.1:8080/status' >/dev/null"]
+      interval: 60s
+      timeout: 10s
+      start_period: 7200s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "2.00", memory: 3072M }

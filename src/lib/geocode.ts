@@ -1,17 +1,12 @@
+// Reverse geocoding via the app's own /api/geocode/reverse, which queries the
+// SELF-HOSTED Nominatim (regional OpenStreetMap extract) server-side — the
+// browser never calls the public nominatim.openstreetmap.org service.
+// Same return contract as before: a short human-readable label.
 export async function reverseGeocode(lat: number, lng: number): Promise<string> {
-  const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=16&addressdetails=1`;
-  const res = await fetch(url, {
-    headers: { "Accept-Language": "en-IN", "User-Agent": "TransportSahayak/PoC (proof-of-concept)" },
+  const res = await fetch(`/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`, {
+    cache: "no-store",
   });
   if (!res.ok) throw new Error("Geocode request failed");
-  const data = await res.json();
-  const a = data.address ?? {};
-  const parts = [
-    a.road ?? a.neighbourhood ?? a.suburb,
-    a.city ?? a.town ?? a.village ?? a.county,
-    a.state_district ?? a.state,
-  ].filter(Boolean);
-  return parts.length
-    ? parts.join(", ")
-    : (data.display_name ?? `${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+  const data = (await res.json()) as { label?: string };
+  return data.label || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
 }

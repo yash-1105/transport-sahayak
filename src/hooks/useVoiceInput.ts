@@ -1,22 +1,24 @@
+import { ticketedWsUrl } from "@/lib/wsTicket";
 import { useCallback, useRef, useState } from "react";
 
-// Server-side streaming speech recognition (Google Cloud Speech-to-Text V2 /
-// Chirp), replacing the previous browser SpeechRecognition/webkitSpeechRecognition
-// implementation. Public contract is unchanged — every field/method below has
+// Server-side streaming speech recognition (Sarvam Saaras v3 streaming STT —
+// replaced Google Cloud Speech-to-Text/Chirp in the 2026-12 self-hosted
+// migration), replacing the earlier browser SpeechRecognition implementation. Public contract is unchanged — every field/method below has
 // the exact same name, type, and behavior as before, so ReportPanel.tsx's
 // VoiceSection needs zero changes.
 //
 // Audio pipeline: mic -> AudioWorklet (public/audio/pcm16-worklet.js, converts
 // to mono PCM16 @ 16kHz) -> WebSocket (binary frames) -> backend /ws/voice
-// (severity_engine/voice_stream.py) -> Speech-to-Text V2 StreamingRecognize.
+// (severity_engine/voice_stream.py) -> Sarvam Saaras v3 (server-side VAD).
 // The backend sends back JSON text frames: {"type":"interim"|"final","text":
-// string} or {"type":"error","message":string}.
+// string} or {"type":"error","message":string}. Saaras in VAD mode emits a
+// FINAL per detected utterance and no interim partials, so interimTranscript
+// simply stays empty (the contract is unchanged).
 
 // "as-IN" (Assamese) is a valid locale for the conversational DISPATCHER
-// (useVoiceDispatcher → /ws/dispatcher, Saaras STT + ElevenLabs TTS). The plain
-// text-mode STT (useVoiceInput → /ws/voice, voice_stream.py) supports only
-// en-IN/hi-IN and its UI selector stays EN/HI; if as-IN ever reached it the
-// backend safely falls back to en-IN, so widening the shared type is harmless.
+// (useVoiceDispatcher → /ws/dispatcher, Saaras STT). The plain text-mode STT
+// (useVoiceInput → /ws/voice, voice_stream.py) accepts en-IN/hi-IN/as-IN; its
+// UI selector stays EN/HI as before.
 export type VoiceLocale = "en-IN" | "hi-IN" | "as-IN";
 
 export interface UseVoiceInput {
@@ -55,16 +57,12 @@ interface TranscriptEvent {
   message?: string;
 }
 
-// Chirp 2 doesn't support recognizing English and Hindi simultaneously
-// within one request on this project's setup (confirmed against the real
-// API — see severity_engine/voice_stream.py) — the selected locale applies
+// The selected locale applies
 // to the whole recording session, same as the previous browser-API hook's
 // per-session `rec.lang`, so it's passed as a query param on the WS URL.
-function getVoiceStreamUrl(locale: VoiceLocale): string | null {
-  const base = process.env.NEXT_PUBLIC_VOICE_STREAM_URL;
-  if (!base) return null;
-  const separator = base.includes("?") ? "&" : "?";
-  return `${base}${separator}locale=${encodeURIComponent(locale)}`;
+// Same-origin /ws/voice with a fresh single-use ticket (src/lib/wsTicket.ts).
+function getVoiceStreamUrl(locale: VoiceLocale) {
+  return ticketedWsUrl("/ws/voice", "voice", { locale });
 }
 
 function isSupported(): boolean {
@@ -161,12 +159,6 @@ export function useVoiceInput(): UseVoiceInput {
         setError(ERROR_MSGS["audio-capture"]);
         return;
       }
-      const wsUrl = getVoiceStreamUrl(locale);
-      if (!wsUrl) {
-        setError(ERROR_MSGS["not-configured"]);
-        return;
-      }
-
       const sessionId = ++sessionIdRef.current;
       const isStale = () => sessionId !== sessionIdRef.current;
 
@@ -197,7 +189,19 @@ export function useVoiceInput(): UseVoiceInput {
         }
         streamRef.current = stream;
 
-        const ws = new WebSocket(wsUrl);
+        const ticketed = await getVoiceStreamUrl(locale);
+        if (isStale()) return;
+        if ("error" in ticketed) {
+          stream.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+          setError(
+            ticketed.error === "not-configured"
+              ? ERROR_MSGS["not-configured"]
+              : "Could not reach the speech service. Check your connection and try again."
+          );
+          return;
+        }
+        const ws = new WebSocket(ticketed.url);
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
 

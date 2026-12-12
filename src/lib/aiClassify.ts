@@ -7,95 +7,37 @@
 // raw description (any language) onto the SAME taxonomy. The model must copy a
 // subType verbatim from the list, which we then validate back to a real entry.
 //
-// Mirrors the existing AI-with-fallback pattern (see /api/voice-clean): if no
-// ANTHROPIC_API_KEY is set, the caller keeps the keyword result — nothing fake.
+// Mirrors the existing AI-with-fallback pattern (see /api/voice-clean): if the
+// backend has no Novita key or the call fails, the caller keeps the keyword
+// result — nothing fake.
 
-import {
-  getTaxonomy,
-  resolveSubtype,
-  type GuessResult,
-} from "@/lib/incidentClassifier";
-
-// Built once: the taxonomy the model must choose from.
-let TAXONOMY_TEXT: string | null = null;
-function taxonomyText(): string {
-  if (TAXONOMY_TEXT === null) {
-    TAXONOMY_TEXT = getTaxonomy()
-      .map(({ category, subtypes }) => `## ${category}\n${subtypes.join("\n")}`)
-      .join("\n\n");
-  }
-  return TAXONOMY_TEXT;
-}
-
-const SYSTEM_PROMPT = `You classify a road-accident first-response report into an official incident taxonomy.
-The report may be in English, Hindi (Devanagari script), or Hinglish (Hindi written in Latin letters). Translate as needed.
-Pick the SINGLE incident type that best matches what the reporter described.
-You MUST copy the chosen value EXACTLY from the taxonomy below — never invent or reword a type.
-Respond with ONLY minified JSON, no commentary:
-{"subType":"<exact type from the list>","confidence":<0.0-1.0>}
-If nothing in the taxonomy plausibly fits, respond: {"subType":null,"confidence":0}
-
-TAXONOMY (grouped by category):
-`;
-
-function extractJson(text: string): unknown {
-  // Models occasionally wrap JSON in ```json fences or prose — grab the object.
-  const match = text.match(/\{[\s\S]*\}/);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[0]);
-  } catch {
-    return null;
-  }
-}
+import { resolveSubtype, type GuessResult } from "@/lib/incidentClassifier";
+import { callBackendInternal } from "@/lib/server/backend";
 
 // Returns a GuessResult built from a validated taxonomy entry, or null when the
 // AI is unavailable / unhelpful (caller falls back to the keyword guess).
-export async function aiClassify(
-  description: string,
-  apiKey: string,
-): Promise<GuessResult | null> {
-  try {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "claude-haiku-4-5-20251001",
-        max_tokens: 128,
-        system: SYSTEM_PROMPT + taxonomyText(),
-        messages: [{ role: "user", content: description }],
-      }),
-    });
-    if (!res.ok) return null;
+// The LLM call itself runs in the Python backend (Novita, task "severity" —
+// see app.py /internal/llm/classify); the model must copy a subType verbatim
+// from the taxonomy and we validate it back to a real entry here.
+export async function aiClassify(description: string): Promise<GuessResult | null> {
+  const out = await callBackendInternal<{ subType: string | null; confidence: number | null }>(
+    "/internal/llm/classify",
+    { text: description },
+  );
+  const subTypeRaw = out && typeof out.subType === "string" ? out.subType : null;
+  if (!subTypeRaw) return null;
 
-    const data = await res.json();
-    const raw = data?.content?.[0]?.text;
-    if (typeof raw !== "string") return null;
+  const resolved = resolveSubtype(subTypeRaw);
+  if (!resolved) return null;
 
-    const parsed = extractJson(raw) as { subType?: unknown; confidence?: unknown } | null;
-    const subTypeRaw = parsed && typeof parsed.subType === "string" ? parsed.subType : null;
-    if (!subTypeRaw) return null;
+  const confidence =
+    typeof out?.confidence === "number" ? Math.max(0, Math.min(1, out.confidence)) : 0.6;
 
-    const resolved = resolveSubtype(subTypeRaw);
-    if (!resolved) return null;
-
-    const confidence =
-      typeof parsed?.confidence === "number"
-        ? Math.max(0, Math.min(1, parsed.confidence))
-        : 0.6;
-
-    return {
-      subType: resolved.subType,
-      category: resolved.category,
-      confidence: Math.round(confidence * 100) / 100,
-      lowConfidence: confidence < 0.5,
-      candidates: [{ subType: resolved.subType, category: resolved.category }],
-    };
-  } catch {
-    return null;
-  }
+  return {
+    subType: resolved.subType,
+    category: resolved.category,
+    confidence: Math.round(confidence * 100) / 100,
+    lowConfidence: confidence < 0.5,
+    candidates: [{ subType: resolved.subType, category: resolved.category }],
+  };
 }

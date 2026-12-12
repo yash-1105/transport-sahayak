@@ -1,51 +1,45 @@
 """dispatcher_assamese.py — the ASSAMESE (as-IN) conversational voice dispatcher.
 
 Pipeline:  caller audio → Sarvam Saaras v3 STT (as-IN — verified working, NOT
-beta-gated) → shared Sarvam reasoning (sarvam-105b-conversations, Gemini
-per-turn fallback) → ElevenLabs eleven_v3 STREAMING TTS → PCM16/24kHz to browser.
+beta-gated) → shared Novita reasoning (llm_reasoning, task voice_as) → Sarvam
+Bulbul v3 STREAMING TTS (as-IN) → PCM16/24kHz to the browser.
 
-Why a separate TTS engine: Sarvam Bulbul does NOT have as-IN enabled on this
-account ("request beta access to as-IN"), and Assamese is only available on
-ElevenLabs' eleven_v3 model. So Assamese speech is served by
-elevenlabs_speech.ElevenLabsV3Stream (a drop-in for BulbulStream). Everything
-ELSE is the Hindi pipeline, reused by inheritance.
+TTS STATUS (self-hosted migration, 2026-12 — read before deploying):
+Bulbul v3 `as-IN` is BETA-GATED on the Sarvam account ("Please request beta
+access to as-IN by contacting our support team." — verified live). The
+previous ElevenLabs eleven_v3 TTS was removed (no credential; the migration
+allows only Sarvam + Novita). Until Sarvam enables as-IN on the account, every
+Assamese reply is delivered through the project's established TTS-failure
+fallback — the `tts_text` frame, rendered as an on-screen text bubble by the
+browser — and is NOT spoken. A once-per-process availability probe
+(`_bulbul_as_available`) avoids paying a failing TTS handshake on every turn.
+The moment Sarvam enables as-IN, speech works with NO code change (the probe
+re-checks every _AS_TTS_PROBE_TTL_S).
 
-DESIGN — zero edits to dispatcher_hindi.py / dispatcher_live.py's runtime:
-`AssameseDispatcherSession` SUBCLASSES `HindiDispatcherSession`, so it inherits —
-byte-for-byte, by `self.`-dispatch — the entire deterministic flow: run()'s
-session lifecycle, the shared Sarvam+Gemini reasoning (`_reason`/`_reason_round`/
-`_gemini_round`), the single-round fast-path machinery, the tool handlers +
-vehicle-pair / same-type overrides, `_compute_still_missing` sequencing, the
-transcript backstop, keep-alive, barge-in (single-reader), and the browser WS
-protocol. Hindi inlines its language-specific text as MODULE constants read
-directly inside methods (not via `self.`), which subclassing alone cannot
-override without editing the Hindi file — so, per the explicit project rule
-("duplication in the Assamese module is strictly preferable to ANY edit to the
-Hindi session"), the handful of methods that read those constants are DUPLICATED
-here with Assamese content. Only the STT object, the TTS object, and Assamese
-text differ. dispatcher_hindi.py and dispatcher_live.py are unchanged.
-
-Fillers: Hindi's `_prewarm_fillers` reads `self._language`, which the base never
-sets → it raises AttributeError inside a fire-and-forget task, so Hindi's
-thinking-gap fillers are already latently inert in production. Assamese also has
-no Bulbul path for fillers, so `_prewarm_fillers` is overridden to a clean no-op
-and `_agent_turn` never launches one (matching Hindi's actual runtime behavior).
+DESIGN: `AssameseDispatcherSession` SUBCLASSES `HindiDispatcherSession`, so it
+inherits — by `self.`-dispatch — the entire deterministic flow: run()'s session
+lifecycle, the shared Novita reasoning (`_reason`/`_reason_round`), the
+single-round fast-path machinery, the tool handlers + vehicle-pair / same-type
+overrides, `_compute_still_missing` sequencing, the transcript backstop,
+keep-alive, barge-in (single-reader), and the browser WS protocol. The class
+language-pack attributes select as-IN STT/TTS, the Assamese prompt and the
+voice_as reasoning model; the handful of methods below that carried Assamese
+text before the language pack existed are kept as they were.
 
 ⚠⚠ ALL ASSAMESE (অসমীয়া) TEXT IN THIS FILE IS MACHINE-AUTHORED, PENDING NATIVE
 REVIEW. It is grammatically plausible and honesty-rule-compliant, but MUST be
-proofread by a native speaker before any real deployment. (Assamese verbs are
-NOT gender-marked the way Hindi's are — "মই কৰোঁ/বুজিছোঁ" is gender-neutral — so
-unlike Hindi there is no voice-gender ↔ verb-grammar sync constraint here.)
+proofread by a native speaker before any real deployment.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from typing import Optional
 
+import httpx
 from fastapi import WebSocket
-from google.genai import types
 
 from . import dispatcher_hindi as _hindi
 from .dispatcher_hindi import HindiDispatcherSession
@@ -53,11 +47,8 @@ from .dispatch_briefing import build_briefing_instruction
 from .dispatcher_live import (
     _DISPATCH_WAIT_S,
     _RECONNECT_APOLOGY,
-    _TOOL_DECLARATIONS,
 )
-from .elevenlabs_speech import ElevenLabsTTSError, ElevenLabsV3Stream
-from .helpline_tools import HELPLINE_TOOL_DECLARATIONS
-from .sarvam_speech import SaarasStream
+from . import sarvam_speech
 
 logger = logging.getLogger("dispatcher_assamese")
 
@@ -219,70 +210,97 @@ submit-ৰ পিছত: কলাৰক কওক ৰিপৰ্ট দাখ�
 কলাৰৰ transcript কেতিয়াবা অলপ অসম্পূৰ্ণ হ'ব পাৰে (speech recognition) — অৰ্থ বুজক; tools, transcript বা কাৰিকৰী কথাৰ উল্লেখ কেতিয়াও নকৰিব।"""
 
 
+# Assamese Bulbul voice (gender-neutral Assamese grammar, so no prompt sync
+# constraint). Only used once Sarvam enables as-IN on the account.
+_AS_TTS_SPEAKER = os.environ.get("SARVAM_TTS_SPEAKER_AS") or None
+# Re-probe interval for Bulbul as-IN availability (seconds).
+_AS_TTS_PROBE_TTL_S = float(os.environ.get("ASSAMESE_TTS_PROBE_TTL_S", "3600"))
+_as_probe: dict = {"checked_at": 0.0, "available": False}
+_as_probe_lock = asyncio.Lock()
+
+
+async def _bulbul_as_available() -> bool:
+    """Is Bulbul as-IN usable on this Sarvam account? One tiny REST synthesis,
+    cached per process for _AS_TTS_PROBE_TTL_S. ASSAMESE_TTS=off forces the
+    text fallback; ASSAMESE_TTS=on skips the probe (e.g. after Sarvam confirms
+    access)."""
+    mode = os.environ.get("ASSAMESE_TTS", "auto").strip().lower()
+    if mode in ("off", "false", "0"):
+        return False
+    if mode in ("on", "true", "1"):
+        return True
+    async with _as_probe_lock:
+        now = time.monotonic()
+        if _as_probe["checked_at"] and now - _as_probe["checked_at"] < _AS_TTS_PROBE_TTL_S:
+            return _as_probe["available"]
+        available = False
+        try:
+            async with httpx.AsyncClient(timeout=8) as c:
+                r = await c.post(
+                    "https://api.sarvam.ai/text-to-speech",
+                    headers={"api-subscription-key": sarvam_speech.require_api_key()},
+                    json={"text": "হয়।", "target_language_code": "as-IN",
+                          "model": sarvam_speech.TTS_MODEL},
+                )
+            available = r.status_code == 200
+            if not available:
+                logger.warning("Bulbul as-IN unavailable (HTTP %s) -- Assamese replies use the "
+                               "on-screen text fallback until Sarvam enables as-IN", r.status_code)
+        except Exception as e:
+            logger.warning("Bulbul as-IN probe failed (%s) -- using text fallback", type(e).__name__)
+        _as_probe.update(checked_at=now, available=available)
+        return available
+
+
 class AssameseDispatcherSession(HindiDispatcherSession):
-    """Assamese dispatcher: Saaras (as-IN) STT + ElevenLabs eleven_v3 TTS +
-    shared Sarvam reasoning. Subclasses HindiDispatcherSession to inherit the
-    ENTIRE deterministic flow; only the STT/TTS objects and the Assamese text
-    below differ. dispatcher_hindi.py is not modified."""
+    """Assamese dispatcher: Saaras (as-IN) STT + Bulbul (as-IN) TTS + shared
+    Novita reasoning. Subclasses HindiDispatcherSession to inherit the ENTIRE
+    deterministic flow; only the language pack and the Assamese text below
+    differ."""
+
+    _language_code = "as-IN"
+    _llm_task = "voice_as"               # llm_reasoning task -> NOVITA_MODEL_VOICE_AS
+    _tts_speaker = _AS_TTS_SPEAKER
+    _L_APOLOGY = _RECONNECT_APOLOGY["hi-IN"]  # substituted to Assamese in _speak_or_fallback
+
+    @staticmethod
+    def _system_prompt() -> str:
+        return _assamese_system_prompt()
 
     def __init__(self, websocket: WebSocket):
-        # HindiDispatcherSession.__init__ wires up EVERYTHING for hi-IN (state,
-        # helpline state, _history, queues, Sarvam keep-alive plumbing, filler
-        # rotation state, interim-dispatch state, gen configs, _openai_tools,
-        # _use_sarvam, ...). We then swap ONLY the language-specific objects.
+        # HindiDispatcherSession.__init__ builds everything from the class
+        # language pack above: as-IN state, Saaras(as-IN), Bulbul(as-IN), and
+        # both generation configs with the Assamese prompt.
         super().__init__(websocket)
-        # Correct the language (super hardcodes "hi-IN"); also set _language,
-        # which the base never sets (see module docstring) — harmless but tidy.
-        self.state.language = "as-IN"
         self._language = "as-IN"
-        # STT stays Sarvam Saaras (as-IN verified working). TTS becomes ElevenLabs
-        # (Bulbul has no as-IN). Both were constructed for hi-IN in super() but
-        # neither opens a socket until first use, so replacing them leaks nothing.
-        self._stt = SaarasStream("as-IN")
-        self._tts = ElevenLabsV3Stream("as-IN")  # voice via ELEVENLABS_VOICE_ID_AS / default
-        # Rebuild the two gen configs with the Assamese system instruction. Tools,
-        # temperature, token ceilings and thinking_budget are IDENTICAL to Hindi's
-        # (reused constants) — only the prompt language changes. Sarvam reads the
-        # system_instruction off these at call time, so both backends get Assamese.
-        _tools = [types.Tool(function_declarations=_TOOL_DECLARATIONS + HELPLINE_TOOL_DECLARATIONS)]
-        _prompt = _assamese_system_prompt()
-        self._gen_config = types.GenerateContentConfig(
-            system_instruction=_prompt,
-            tools=_tools,
-            temperature=0.4,
-            max_output_tokens=_hindi._MAX_OUTPUT_TOKENS,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-        )
-        self._briefing_config = types.GenerateContentConfig(
-            system_instruction=_prompt,
-            tools=_tools,
-            temperature=0.4,
-            max_output_tokens=_hindi._BRIEFING_MAX_OUTPUT_TOKENS,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-        )
+
+    async def _preconnect_tts(self) -> None:
+        # Skip the pre-connect while as-IN is beta-gated (it would only fail).
+        if await _bulbul_as_available():
+            await super()._preconnect_tts()
 
     # ── Fillers disabled for as-IN (no Bulbul path; Hindi's are latently inert) ──
     async def _prewarm_fillers(self) -> None:
         return
 
-    # ── Speaking: substitute inherited Hindi error lines + ElevenLabs fallback ──
+    # ── Speaking: substitute inherited Hindi error lines + as-IN TTS availability ──
     async def _speak_or_fallback(self, text: str, allow_bargein: bool = True, pipeline: bool = False) -> bool:
         """Swap the rare Hindi error/notice constants the INHERITED methods speak
-        (reprompt / STT-failure / both-backends apology) for their Assamese
-        equivalents — this single chokepoint avoids duplicating the large,
-        concurrency-sensitive _collect_user_utterance / _reason just for those
-        strings. Then delegate to the inherited speak path (barge-in, playback
-        timing, 24kHz math — all engine-agnostic; ElevenLabs is 24kHz too). The
-        inherited method's own `except` only catches SarvamTTSError, so an
-        ElevenLabs failure is caught HERE and surfaced as the tts_text bubble (the
-        exact same graceful degradation Bulbul failures use)."""
+        (reprompt / STT-failure / apology) for their Assamese equivalents — this
+        single chokepoint avoids duplicating the large, concurrency-sensitive
+        _collect_user_utterance / _reason just for those strings. Then, if
+        Bulbul as-IN is enabled on the account, delegate to the inherited speak
+        path (barge-in, playback timing, 24kHz math, and its own SarvamTTSError
+        -> tts_text fallback); otherwise deliver the text fallback directly."""
         text = _AS_LINE_SUBS.get(text, text)
-        try:
-            return await super()._speak_or_fallback(text, allow_bargein=allow_bargein, pipeline=pipeline)
-        except ElevenLabsTTSError:
-            logger.exception("ElevenLabs TTS failed — falling back to on-screen text")
+        if not await _bulbul_as_available():
+            # Bulbul as-IN not enabled on the account (beta-gated): deliver the
+            # reply through the SAME tts_text fallback a Bulbul failure uses,
+            # without paying a failing TTS handshake every turn.
+            await self._safe_send_json({"type": "transcript", "role": "model", "text": text})
             await self._safe_send_json({"type": "tts_text", "text": text})
             return True
+        return await super()._speak_or_fallback(text, allow_bargein=allow_bargein, pipeline=pipeline)
 
     # ── Speech rendering: Assamese openers ──────────────────────────────────────
     def _render_for_speech(self, text: str) -> str:
@@ -343,7 +361,7 @@ class AssameseDispatcherSession(HindiDispatcherSession):
         )
 
     # ── One agent turn (Assamese opening line / fallback / canonical; no filler) ─
-    async def _agent_turn(self, gemini_client, user_text: str, config=None) -> None:
+    async def _agent_turn(self, user_text: str, config=None) -> None:
         """Assamese twin of Hindi's _agent_turn. Identical choreography
         (status → reason → speak → turn_complete → listen), with three Hindi
         constants swapped for Assamese (_AS_OPENING_LINE / _AS_OPENING_FALLBACK_
@@ -352,10 +370,10 @@ class AssameseDispatcherSession(HindiDispatcherSession):
         `self.` dispatch, so they use THIS class's overrides."""
         turn_start = time.monotonic()
         await self._safe_send_json({"type": "status", "state": "thinking"})
-        # Open the ElevenLabs client in parallel with reasoning (removes connect
+        # Open the Bulbul socket in parallel with reasoning (removes connect
         # time from the audible-silence critical path). Non-fatal on failure.
         asyncio.create_task(self._preconnect_tts())
-        reply = await self._reason(gemini_client, user_text, config=config)
+        reply = await self._reason(user_text, config=config)
         completed = True
         if self._opening_line_pending:
             # OPENING TURN: fixed 1033 greeting + the model's opening reply as ONE
@@ -418,8 +436,6 @@ class AssameseDispatcherSession(HindiDispatcherSession):
         if question is None:
             return _skip(f"no-canonical-q[{missing[0][:30]}]")
         if not ack:
-            if not self._use_sarvam:
-                return _skip("empty-ack-gemini-primary")
             ack = self._default_fast_ack()
         if ack[-1] not in "।.!…":
             ack += "।"
@@ -428,7 +444,7 @@ class AssameseDispatcherSession(HindiDispatcherSession):
         return f"{ack} {question}"
 
     # ── Closing briefing: Assamese hold line + as-IN briefing instruction ───────
-    async def _deliver_dispatch_briefing(self, gemini_client) -> None:
+    async def _deliver_dispatch_briefing(self) -> None:
         """Assamese twin of Hindi's _deliver_dispatch_briefing — same flow (hold
         line → bounded wait for dispatch_update → briefing turn → call_complete),
         with the Assamese hold line and language_code="as-IN" (which routes
@@ -444,5 +460,5 @@ class AssameseDispatcherSession(HindiDispatcherSession):
             return
         instruction = build_briefing_instruction(self.state, self._dispatch_info, "as-IN")
         self._turn_stats = {}
-        await self._agent_turn(gemini_client, instruction, config=self._briefing_config)
+        await self._agent_turn(instruction, config=self._briefing_config)
         await self._safe_send_json({"type": "call_complete"})

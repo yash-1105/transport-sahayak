@@ -1,5 +1,14 @@
 # Exotel AgentStream ↔ Hindi Voice Dispatcher
 
+> **2026-12 self-hosted migration:** every reference below to Gemini / Railway /
+> Vercel is historical. Reasoning is now Novita (same tools, prompts and
+> deterministic sequencing), English and Assamese run the same Saaras → Novita →
+> Bulbul pipeline as Hindi (Gemini Live is removed), and the endpoint is served by
+> the self-hosted `transport-sahayak` stack with a required `?token=`. Current
+> config: "Environment variables", "Exact WSS URL" and "Deployment steps" below,
+> and `SELF_HOSTED_DEPLOYMENT.md`.
+
+
 Telephony transport for the **existing** Hindi voice assistant. A phone call placed
 to an Exotel ExoPhone is streamed over Exotel's **Voicebot / AgentStream**
 bidirectional WebSocket into this backend, which runs the **exact same**
@@ -115,19 +124,21 @@ substituted.
 
 ## Environment variables
 
-Set on the **Railway service that runs `app.py`** (same service as the browser
-dispatcher). All optional — with `EXOTEL_ENABLED` unset the endpoint isn't mounted.
+Self-hosted (2026-12): set in `deploy/config/backend.env` (non-secret) and
+`~/.config/transport-sahayak/generated.env` (the `EXOTEL_WS_TOKEN` secret), both
+injected by `deploy/ts.sh`. See `SELF_HOSTED_DEPLOYMENT.md`.
 
 ```bash
 EXOTEL_ENABLED=true               # master switch (default false => WS endpoint not mounted)
+EXOTEL_WS_TOKEN=<secret>          # REQUIRED ?token= on the stream URL (constant-time check, close 1008 otherwise)
 EXOTEL_DEBUG=false                # verbose per-event/size/latency logs (no PII/audio) — default off
 EXOTEL_WS_PATH=/exotel/ws         # WS endpoint path (default /exotel/ws)
 EXOTEL_HEALTH_PATH=/exotel/health # health endpoint path (default /exotel/health)
 EXOTEL_SAMPLE_RATE=8000           # Exotel's DEFAULT PCM16 rate (8k; also 16k/24k). Auto-corrected from the `start` frame's media_format if it differs
 
-# services.py — server-side reuse of the app's own APIs for phone calls
-APP_BASE_URL=https://transport-sahayak.vercel.app   # where /api/aggregator/responders, /api/routes/matrix & /api/potholes live (default http://localhost:3000)
-NOMINATIM_URL=https://nominatim.openstreetmap.org   # forward-geocoder (default public endpoint)
+# services.py — server-side reuse of the app's own APIs for phone calls (Docker-internal)
+APP_BASE_URL=http://web:3000      # /api/aggregator/responders, /api/routes/matrix, /api/potholes
+NOMINATIM_URL=http://nominatim:8080   # SELF-HOSTED forward geocoder (never the public endpoint)
 
 # HTTP resilience for every external call in services.py
 EXOTEL_HTTP_TIMEOUT=8             # seconds, per attempt (default 8)
@@ -138,33 +149,35 @@ EXOTEL_HTTP_RETRIES=2             # extra attempts after the first, transient fa
 time. A **hard** misconfig (bad `EXOTEL_WS_PATH`, non-numeric/zero `EXOTEL_SAMPLE_RATE`,
 malformed `APP_BASE_URL`, nonsensical HTTP settings) → the WS endpoint is **not**
 mounted (the browser service stays up; `/exotel/health` reports `misconfigured`).
-**Soft** issues (localhost `APP_BASE_URL`, missing `SARVAM_API_KEY` / Google creds the
-Hindi pipeline needs) are logged as warnings.
-
-Existing Sarvam/Gemini/Vertex vars (`SARVAM_API_KEY`, `GEMINI_TEXT_MODEL`,
-`GOOGLE_SERVICE_ACCOUNT_JSON_BASE64`, …) are **reused unchanged** — the Hindi
-pipeline is identical.
+**Soft** issues (missing `SARVAM_API_KEY` / `NOVITA_API_KEY`, no `EXOTEL_WS_TOKEN`)
+are logged as warnings. No Google credentials are used any more.
 
 ---
 
 ## Exact WSS URL
 
-The endpoint is on the **same** Railway host as the browser dispatcher
-(`NEXT_PUBLIC_DISPATCHER_WS_URL` → `.../ws/dispatcher`), just a different path:
+Self-hosted, the stream is served by the `transport-sahayak` nginx proxy (same
+host as the web app), and **must** carry the token:
 
 ```
-wss://<your-app.py-railway-domain>/exotel/ws
+wss://<authorised-https-hostname>/exotel/ws?token=<EXOTEL_WS_TOKEN>
 ```
 
-- **Local dev:** `ws://localhost:8000/exotel/ws`
-- **Production:** `wss://<your-railway-domain>/exotel/ws`
+- Read the token on the server (never paste it into chat/tickets):
+  `sed -n 's/^EXOTEL_WS_TOKEN=//p' ~/.config/transport-sahayak/generated.env`
+- **Locale:** the IVR DTMF-selects the language before the stream connects; pass it
+  as `&locale=hi-IN|en-IN|as-IN` on the URL **or** as the applet's
+  `custom_parameters.locale`. Default when absent: `hi-IN`. Every locale runs the
+  same Saaras → Novita → Bulbul pipeline (Assamese replies have no audio until
+  Sarvam enables Bulbul `as-IN` — see SELF_HOSTED_DEPLOYMENT.md).
+- **Local testing (no phone call):** `ws://127.0.0.1:8091/exotel/ws?token=...` —
+  `scripts/protocol_e2e.py exotel` emulates an AgentStream session.
+- Exotel cannot reach `127.0.0.1`: production needs a public **HTTPS/WSS**
+  hostname terminating TLS in front of port 8091 (manual step).
 
-Locale is fixed to Hindi server-side (`ExotelHindiSession`), so **no `?locale=`
-query param is required** (unlike the browser `/ws/dispatcher?locale=hi-IN`).
-
-**Health probe:** `GET https://<your-railway-domain>/exotel/health` →
-`{status: "disabled" | "misconfigured" | "ok", ok, errors[], warnings[], config{}}`.
-Always mounted (even when disabled), returns no secrets — safe for uptime checks.
+**Health probe:** `GET https://<host>/exotel/health` →
+`{status: "disabled" | "misconfigured" | "ok", ok, errors[], warnings[], config{}}`
+(includes `stream_auth: "token"`). Returns no secrets — safe for uptime checks.
 
 ---
 
@@ -174,7 +187,7 @@ In the Exotel dashboard, build an **App Bazaar flow** for the ExoPhone:
 
 1. **Voicebot applet** (a.k.a. AgentStream / bidirectional streaming) as the flow's
    first/primary applet.
-2. **WebSocket URL:** `wss://<your-railway-domain>/exotel/ws`
+2. **WebSocket URL:** `wss://<host>/exotel/ws?token=<EXOTEL_WS_TOKEN>` (optionally `&locale=`)
 3. **Streaming format:** raw **PCM16 (linear16 / "slin"), mono, 8 kHz** (Exotel's
    default; `EXOTEL_SAMPLE_RATE=8000`). 16 k/24 k also work — the adapter reads the
    actual rate from the `start` frame's `media_format.sample_rate` and resamples
@@ -201,17 +214,15 @@ this is satisfied; keep it in mind if the pipeline ever cold-starts slowly.
 
 ## Deployment steps
 
-1. **Deploy the backend** (this repo's `app.py`) to Railway as usual. The Exotel
-   files ship with it; nothing else in the deploy changes.
-2. **Set env vars** on that Railway service: `EXOTEL_ENABLED=true` and
-   `APP_BASE_URL=https://transport-sahayak.vercel.app` (so server-side responder /
-   complaint lookups hit the live app). `EXOTEL_WS_PATH` / `EXOTEL_SAMPLE_RATE` only
-   if you deviate from defaults.
-3. **Confirm the WSS URL** is reachable: `wss://<railway-domain>/exotel/ws`.
-4. **Configure the Exotel Voicebot flow** (above) with that URL and bind it to the
-   trial ExoPhone.
-5. **Place a test call** to the ExoPhone and walk the checklist below.
-6. Leave the browser app untouched — it keeps using `/ws/dispatcher`.
+1. The backend ships in the `transport-sahayak` Compose project (`ts-backend`);
+   `EXOTEL_ENABLED=true` is already set in `deploy/config/backend.env`.
+2. Once an authorised public HTTPS hostname fronts port 8091, confirm
+   `https://<host>/exotel/health` returns `ok`.
+3. In the Exotel dashboard, change the Voicebot applet's WebSocket URL to
+   `wss://<host>/exotel/ws?token=<EXOTEL_WS_TOKEN>` (plus `&locale=` per IVR branch).
+   **This is a manual, owner-approved change** — nothing in this repo edits the
+   Exotel account.
+4. Place a test call (chargeable — requires approval) and walk the checklist below.
 
 ---
 

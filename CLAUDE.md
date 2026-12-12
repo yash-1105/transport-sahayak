@@ -11,11 +11,11 @@
 | # | Rule |
 |---|------|
 | 1 | **No fake real-time data presented as real.** No live ambulance GPS, no fake ETAs from invented traffic, no auto-escalation timers. Exception: a clearly-labelled **simulated** ambulance marker may animate along the actual highlighted route as a visual demo aid, as long as it is unmistakably tagged "Simulated" in the UI and never implies real vehicle tracking. |
-| 2 | **Google traffic ETAs are allowed** — labelled exactly as `"Est. drive time from [Facility], current traffic — vehicle leaving now."` Never as `"ambulance arriving in X."` We do not track ambulances. |
+| 2 | **Drive times are road-network estimates** (self-hosted OSRM, no traffic feed) — labelled `"Est. drive time from [Facility], road-network estimate (no live traffic) — vehicle leaving now."` Never `"current traffic"` (there is no traffic source — never fabricate one) and never `"ambulance arriving in X."` We do not track ambulances. If a licensed traffic source is integrated later (behind `src/lib/server/routing.ts`), the label may say "current traffic" only for estimates that actually used it. |
 | 3 | **No phantom infrastructure.** If a feature needs field equipment that doesn't exist (GPS terminals, in-vehicle radios), don't build it. |
 | 4 | **Sample data must be labelled** — in code (`"sample": true` on every record) AND in the UI (amber banner on all four synthetic layers). |
 | 5 | **Dispatch alert = notification record only.** Who was notified, what was sent, when. No acknowledgement, crew status, or en-route status ever implied. |
-| 6 | **Google Places is an ingestion source only** (2026-07 DPG refactor, per explicit user decision — supersedes the earlier "never persisted beyond place IDs" rule). Places content is persisted ONLY inside the Aggregator DPG's responder registry, limited to the minimum served fields (place ID, name, coordinates, address, phone, facility type) and stamped `Last Synced At` with a 24h re-sync TTL (Google ToS caching discipline — flag any longer retention). The frontend NEVER calls Google Places directly and never renders a live Places response; open-now status is deliberately never persisted. |
+| 6 | **External POI sources are ingestion sources only.** Since 2026-12 the source is OpenStreetMap (offline extraction from the regional Geofabrik extract, `deploy/osm/extract_pois.py` → `src/lib/aggregator/osmSync.ts`, Data Origin `openstreetmap`, ODbL — attribution shown on the map). POI content lives ONLY in the Signals responder registry, limited to the minimum served fields (id, name, coordinates, address, phone, facility type). The frontend never reads POI sources directly. Google Places is no longer used and Google-derived content must not be reintroduced. |
 
 ---
 
@@ -23,30 +23,69 @@
 
 | Concern | Choice |
 |---------|--------|
-| Framework | Next.js 16 App Router + TypeScript |
-| Styling | Tailwind CSS v4 |
-| Map | `@vis.gl/react-google-maps` + Google Maps JS API (`ssr: false` dynamic import via `MapLoader.tsx`) |
-| POI / responder data | **Aggregator DPG** (responder domain of the local Signals instance) — sole source of ALL responder/service entities (curated + synthetic + Google-synced). Google Places API (New) feeds it via the sync pipeline only (`src/lib/aggregator/googleSync.ts`) |
-| Routing / drive times | Google Routes API (New) — `computeRouteMatrix` + `computeRoutes`, `TRAFFIC_AWARE` |
-| Reverse geocoding | Nominatim / OpenStreetMap (public endpoint, no key needed) |
-| Voice input | Browser Web Speech API — `en-IN`, `hi-IN`, `as-IN` locales |
-| AI severity | Anthropic Messages API — `claude-sonnet-4-6` via `/api/assess` route handler |
+| Framework | Next.js 16 App Router + TypeScript, `output: "standalone"` (Docker) |
+| Styling | Tailwind CSS v4; fonts self-hosted via `@fontsource` (`next/font/local`) — no Google Fonts |
+| Map | **MapLibre GL JS 6** + **PMTiles** (OpenMapTiles schema, OSM Bright style) served from `/map/*`; React wrapper `src/components/map/maplibre.tsx` (Map / AdvancedMarker / InfoWindow / Circle / Polyline / useMap — API-compatible with the old `@vis.gl` usage); clustering via `supercluster` (`ClusteredLayer.tsx`) |
+| POI / responder data | **Signals DPG responder registry** (Aggregator) — sole source of ALL responder/service entities (curated + synthetic fixtures, OSM POIs, volunteers) |
+| Routing / drive times | **OSRM** (self-hosted, MLD, car profile) behind `src/lib/server/routing.ts` — road-network estimates, NO traffic |
+| Geocoding | **Self-hosted Nominatim** (`/api/geocode/reverse`; backend forward geocoding for phone landmarks) — never the public endpoint |
+| Voice input | `/ws/voice` → Sarvam Saaras v3 (finals only, no interim) |
+| LLM (all tasks) | **Novita** (OpenAI-compatible) — `severity_engine/llm_reasoning.py`; per-task models, see `docs/MODEL_SELECTION.md` |
+| AI severity | Python rule-first engine (`severity_engine/engine.py`) via `/api/assess`; Novita only reads free text; heuristic fallback |
+| Accounts / DB | Local PostgreSQL (`db/migrations/`), backend auth `src/lib/server/auth.ts` (scrypt, `ts_session` HttpOnly cookie), CSRF in `src/proxy.ts` |
 | State | Zustand — `useEventLog` (append-only), `useRoutingStore` (polylines), `useLocaleStore` (i18n) |
 | i18n | Flat string map `src/i18n/strings.ts` — EN / HI / AS, session-persisted via `sessionStorage` |
 
 ---
 
+## Self-hosted architecture (2026-12) — READ FIRST; supersedes anything below that mentions Google / Gemini / Vertex / Supabase / Vercel / Railway / ElevenLabs / Anthropic
+
+The whole stack runs on one office server as Docker Compose project **`transport-sahayak`**
+(`deploy/docker-compose.yml`, always driven through `deploy/ts.sh`, which injects secrets from
+`~/.config/transport-sahayak/*.env`). Full runbook: **`SELF_HOSTED_DEPLOYMENT.md`**.
+
+- **Only external providers: Novita (LLM) and Sarvam (STT/TTS).** No Google Cloud / Maps / Gemini /
+  Vertex / Chirp / Cloud TTS, no Supabase, no Anthropic, no ElevenLabs — and **no other provider may be
+  added as a fallback**. Fallback models are other Novita models.
+- Containers: `ts-proxy` (nginx, `127.0.0.1:8091` — the only published port), `ts-web`, `ts-backend`,
+  `ts-app-db`, `ts-signals-api`/`-db`/`-redis`, `ts-osrm`, `ts-nominatim`. Data stores and internal
+  map services are on an `internal: true` network.
+- **Shared server — Marine Analytics runs on :8090 (`marine-*` containers) and `mypoc*` projects exist.
+  Never touch them, never prune globally, never restart the Docker daemon.** Nominatim must never use a
+  flatnode file (it is planet-sized and filled this disk once).
+- Browser WebSockets need a single-use HMAC ticket from `/api/ws-ticket` (`severity_engine/ws_auth.py`,
+  `WS_TICKET_SECRET`); `/exotel/ws` needs `?token=EXOTEL_WS_TOKEN`; backend internal endpoints need
+  `x-internal-token` (`BACKEND_INTERNAL_TOKEN`).
+- **Voice: one pipeline for all three locales.** `HindiDispatcherSession` (Saaras → Novita → Bulbul) is
+  the implementation; `EnglishDispatcherSession` (`dispatcher_english.py`) and
+  `AssameseDispatcherSession` are data-only language subclasses (prompts, canonical questions,
+  openers, speaker). Gemini Live, `english_briefing.py`, `gemini_client.py`, `google_credentials.py`
+  and `elevenlabs_speech.py` are deleted. `dispatcher_live.py` keeps only the shared `DispatcherSession`
+  base (tools, `DispatcherState`, `next_question`, transcript backstop, classifier overrides).
+- **Assamese TTS:** Bulbul `as-IN` returns HTTP 400 on this account (beta-gated) → replies go out as
+  `tts_text` (on-screen); `ASSAMESE_TTS=auto` re-probes per call. Never claim Assamese speech works
+  until a live call shows audio.
+- **Novita quirks:** `zai-org/glm-5.3-flash` sometimes omits `field` in `update_form_field` —
+  `_tool_update_form_field` infers it from `flag_name` / `sub_type` / `text_value` (never guesses a
+  bare number), and the fast path is skipped whenever any tool result is `ok: False` so the model gets
+  its second round. `reasoning_effort: "none"`; a warning is logged if reasoning tokens appear.
+- **Signals DPG** is pinned to upstream `a32ac2d16e07` (`deploy/signals/PIN.md` — newer upstream rejects
+  the contract). Contract instance URL `http://localhost:2742` = `SIGNALS_INSTANCE_URL` = Signals
+  `API_DOMAIN`; the app reaches it at `SIGNALS_API_URL=http://signals-api:2742`. Bootstrap:
+  `deploy/ts.sh bootstrap-signals` (idempotent), `seed-registry`, `ingest-osm`.
+- **Accounts:** Supabase is gone. `/api/auth/{signup,signin,signout,session}`, `/api/profile`,
+  `/api/suraksha-mitra`; roles citizen/operator/admin, operators only via `deploy/ts.sh create-user`
+  (password on stdin). `useIsOperator()` reads the server-reported role — the UI check is cosmetic,
+  every operator route re-checks server-side. No historical Supabase/Signals data was migrated (no
+  exports were available).
+- Live tests: `scripts/voice_e2e.py`, `scripts/protocol_e2e.py` (run inside `ts-backend`),
+  `scripts/selfhost_smoke.py` (HTTP, 43 checks). `python tests.py` stays network-free.
+
 ## Voice Dispatcher — Python Backend (`app.py` + `severity_engine/`)
 
-A separate FastAPI service (deployed on Railway, not Vercel) backs the "Voice" tab's conversational dispatcher at `/ws/dispatcher`, plus the plain speech-to-text tab at `/ws/voice` (Google Chirp — untouched by any of this). **English and Hindi run on two completely different pipelines** — `app.py`'s `/ws/dispatcher` route picks one by `?locale=`:
+> **2026-12:** every locale (`en-IN`, `hi-IN`, `as-IN`) now runs the Sarvam Saaras → **Novita** → Sarvam Bulbul pipeline (`dispatcher_hindi.py` + the `dispatcher_english.py` / `dispatcher_assamese.py` language subclasses); `/ws/voice` is Saaras; `/ws/chat` is `dispatcher_chat.py` on Novita. Wherever this section says "Gemini", read "the Novita reasoning model". The English-only subsections below about **Gemini Live** (reconnects, watchdog, closing-briefing Rounds 1–6, voice matching) are **HISTORICAL** — that code is deleted; they are kept only for the lessons they record. The frontend mic-gating lesson (wait for queued playback before reopening the mic) still applies to `useVoiceDispatcher.ts`.
 
-| Locale | STT | Reasoning | TTS | File |
-|--------|-----|-----------|-----|------|
-| `en-IN` — conversation phase | Gemini Live (built-in) | Gemini Live (built-in, native-audio) | Gemini Live (built-in) | `severity_engine/dispatcher_live.py` |
-| `en-IN` — closing briefing (post-submit) | — (no caller speech expected) | Gemini **Flash** `generate_content` (Vertex, text-only, one batch call — see below) | **Google Cloud Text-to-Speech** (batch synthesis) | `severity_engine/english_briefing.py` |
-| `hi-IN` | Sarvam **Saaras v3** (streaming WS) | Plain Gemini `generate_content` (Vertex, text-only, no Gemini Live) | Sarvam **Bulbul v3** (streaming WS) | `severity_engine/dispatcher_hindi.py` |
-
-**English is two separate mechanisms end to end (2026-07 redesign — see "Post-submission closing briefing" below for the full history of why):** Gemini Live handles the conversation ONLY, up through one short acknowledgment after `submit_incident` ("your report has been submitted successfully — stay on the line"); Gemini Live's job in the call ends there. Everything after that — responder ETAs, SOP guidance, follow-up script, closing — is generated as plain text by Gemini Flash and spoken by Google Cloud TTS, entirely outside Gemini Live. Hindi is unaffected — it still has exactly one reasoning/TTS mechanism for the whole call.
+The FastAPI service (`ts-backend`) backs the "Voice" tab at `/ws/dispatcher?locale=`, plain STT at `/ws/voice`, text chat at `/ws/chat`, and Exotel at `/exotel/ws`.
 
 `HindiDispatcherSession` **subclasses** `DispatcherSession` — it reuses the exact same tool handlers (`search_incident_type` with the vehicle-pair override so "कार ट्रक से टकराई" never records as Car vs. Car, `update_form_field`'s taxonomy validation, `submit_incident`'s hard-gated required fields), the same `DispatcherState`, the same deterministic `next_question` sequencing, and the same browser-facing WebSocket protocol (`ready` / `status` / `form_update` / `request_location` / `submitted` / `turn_complete` / `transcript` / binary PCM audio out). Only the audio/reasoning transport differs. **Never edit `dispatcher_live.py` (or its English system prompt) to fix a Hindi issue** — Hindi-only behavior belongs in `dispatcher_hindi.py`'s own system prompt.
 
@@ -60,19 +99,19 @@ Real reported bug (no headphones, laptop speaker): the agent classified an incid
 
 Fixed in `useVoiceDispatcher.ts`'s `"status"` handler: the transition to `"listening"` specifically is now delayed by however much audio is still scheduled in the playback queue (`nextStartTimeRef.current - ctx.currentTime`, the same calculation already used for the `"call_complete"` drain-wait) plus a 250ms margin, guarded by a `statusSeqRef` sequence counter so a newer status (e.g. the very next turn already starting to speak) correctly supersedes and skips a now-stale pending mic-open rather than forcing it anyway. The redundant unconditional `turn_complete` → `"listening"` handler was removed entirely — every real `turn_complete` on the backend (`dispatcher_live.py`) is already followed by an explicit `"status"` message (`"listening"`, or `"thinking"` post-submission — see below) or a `"call_complete"`, so the frontend no longer needs (and should not have) its own independent fallback that ignores what the backend actually said. **If you touch `useVoiceDispatcher.ts`'s status handling again: never gate mic-open on a signal that only reflects server-side generation completion — always wait out whatever's still queued in `nextStartTimeRef`.** Hindi (`dispatcher_hindi.py`) was never at risk of this specific failure mode: its own `_speak_or_fallback` already computes and waits out the real TTS playback duration server-side (`playback_ends`) before ever telling the frontend to re-enter listening, so its status transitions are already synced to actual audio completion, not generation completion.
 
-### English reconnect resilience — `_MAX_RECONNECTS` / `_RECONNECT_BACKOFF_S` (`dispatcher_live.py`)
+### English reconnect resilience — `_MAX_RECONNECTS` / `_RECONNECT_BACKOFF_S` (`dispatcher_live.py`)  — HISTORICAL (Gemini Live, removed 2026-12)
 
 Real reported bug: a live call hit `"The voice service hit a technical problem. Please end the call and try again."` — the reconnect loop in `run()` exhausted its budget and gave up. **Investigated live against this project's real Vertex credentials (2026-07) and found no reproducible code regression**: 5 rapid-fire Gemini Live sessions connected and responded correctly in a row (ruling out a project-level quota/outage at the time of investigation), and extensive fuzzing of every code path a live session touches — the transcript backstop, `_classify_incident_text`, the post-submission briefing state machine, 200+ steps of randomized incremental transcript growth, 25 hand-picked edge-case fragments (empty, single-char, artifacts, very long, mixed-script) — turned up zero exceptions. This matches the class of issue the reconnect loop already exists for and documents in its own comment ("Google-side session limits, transient stream failures"), not a new one introduced by recent changes.
 
 Since the cause couldn't be pinned to a specific bug, the fix is resilience, not a targeted patch: `_MAX_RECONNECTS` raised from 2 to 4 (3 total attempts → 5), and the flat 1.0s reconnect sleep replaced with exponential backoff (`_RECONNECT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0)`, capped at the last entry) — mirroring the shape `RECONNECT_DELAYS_MS` already uses on the frontend for its own, separate reconnect layer (browser↔backend WebSocket, distinct from this backend↔Gemini-Live reconnect). A transient multi-second hiccup now has meaningfully more real time to clear before the call gives up. If this recurs even with the larger budget, the next actionable step is pulling Railway's live logs at the time of failure (`logger.exception("Gemini Live session failed to start/run")` / `logger.warning("Watchdog: nudge did not revive the session...")`) for the ACTUAL exception — nothing further can be diagnosed offline without them.
 
-### Watchdog nudge racing the model's own in-flight response — `_tool_activity_at` (`dispatcher_live.py`)
+### Watchdog nudge racing the model's own in-flight response — `_tool_activity_at` (`dispatcher_live.py`)  — HISTORICAL (Gemini Live, removed 2026-12)
 
 Real reported bug: Gemini Live asked the same question twice / repeated its own speech, during the live CONVERSATION phase (before submission) — a different failure mode from the post-submission briefing bugs documented elsewhere in this file. Root cause, found via focused investigation: `_watchdog`'s response-timeout branch only tracked `_model_last_spoke` (audio-only, **deliberately** — a caller left hanging behind silent tool churn with no spoken reply must still eventually get nudged, "never leave the user without a spoken reply") and `_caller_last_spoke`. A caller statement needing several sequential tool calls (e.g. `search_incident_type` followed by more than one `update_form_field` call for a multi-fact statement) plus real network/Vertex round-trip latency could take long enough to exceed `_RESPONSE_TIMEOUT_S` (12s) **while the model's real response to that statement was still in flight** — `_model_last_spoke` hadn't moved yet because no audio had arrived, but the model wasn't idle, it was actively working. The watchdog would then inject a synthetic `"(The caller is still waiting for your reply. Respond to their last statement now.)"` turn into the SAME live session. Gemini Live is reactive to whatever turns it receives, so this produced a genuine second, overlapping response to one caller statement — the nudge text itself naturally makes the model re-ask whatever it was already mid-way through asking, which is exactly "asks the same question twice."
 
 Fixed with `_tool_activity_at`, a timestamp updated on every individual tool-call receipt (before AND after each call in a multi-call turn, so a slow multi-tool-call turn keeps extending the grace window as it makes genuine progress, not just once at the start) — kept **separate** from `_model_last_spoke`, which must keep meaning "the model actually spoke" for the pre-existing safety net to still work. The watchdog's `waiting_since` for the response-timeout branch is now `max(self._caller_last_spoke, self._tool_activity_at)`: ongoing tool-call activity keeps resetting the clock (no more premature nudge mid-flight), but a session with NO activity of any kind (no tool calls, no speech) for the full timeout still gets nudged/reconnected exactly as before — the fix narrows the false-positive window without weakening the genuine-hang detection it exists for. Regression-tested in `tests.py` with a real (not mocked-away) `asyncio.sleep`-driven watchdog loop: one test drives repeated tool-call activity for longer than the (shrunk-for-speed) timeout and asserts zero nudges were sent; a second asserts genuine silence still triggers a nudge. Both were verified to actually exercise the watchdog's real timeout branch (an earlier draft of the first test set `caller_last_spoke == model_last_spoke`, which trivially skipped the branch entirely and would have "passed" for the wrong reason) and to genuinely fail without the fix applied (confirmed by temporarily reverting the fix and re-running).
 
-### Post-submission closing briefing
+### Post-submission closing briefing  — HISTORICAL (Gemini Live, removed 2026-12)
 
 The call no longer ends at `submit_incident`. Flow: the backend sends `submitted` as before (frontend runs its EXISTING assess + MatchingPanel flow untouched) → `ReportPanel.tsx` reads the resulting `ROUTE_ESTIMATED` / `HOSPITAL_MATCHED` event-log entries (the exact numbers the dashboard cards display — **nothing recomputed, no new API call**) and sends them back over the still-open dispatcher WS as one `{"type":"dispatch_update","services":{ambulance|fire|towing|hospital|police}}` frame (debounced 2.5s in an effect) → the backend delivers the closing content — responder ETAs → SOP safety guidance → follow-up-call script → goodbye — then sends `{"type":"call_complete"}`, on which the frontend ends the call after draining queued playback.
 
@@ -161,45 +200,26 @@ Rules that must never be violated when touching this integration:
 - **The event log (`src/store/eventLog.ts`) stays pure** — publish hooks live at the call sites (`ReportPanel.proceedWithIncident`/`runAssessment`, `MatchingPanel.DispatchSection`), not inside store actions. Per-incident publish status lives in `src/store/signalsSyncStore.ts` (drives the "Signals ✓ / unavailable" badge — "✓" only after Signals acknowledged the create).
 - Env: `SIGNALS_API_URL` / `SIGNALS_API_KEY` / `SIGNALS_AGG_ORG_ID` / `SIGNALS_REGISTRY_API_KEY` (the ingestion-service key, `network_service` org — also required for responder serving) — all server-side only (never `NEXT_PUBLIC_`). Without keys the Signals mirror is off AND map/matching layers are empty (`source:"no_key"`); a brief Aggregator outage serves the last-good in-memory payload (`source:"aggregator_cached"`).
 
-## Production deployment — Signals DPG on Railway (2026-07)
+## Production deployment — HISTORICAL (Vercel + Railway, until 2026-12)
 
-For local dev the Signals instance runs on `localhost:2742` (see `signals/README.md`). For the **deployed Vercel app** (`transport-sahayak.vercel.app`), the responder backend had to be reachable from Vercel's servers, so the Signals DPG (`signals-dpg` repo, a sibling at `~/Desktop/EY/transport-sahayak/signals-dpg`) is deployed to **Railway** (Fastify API + managed Postgres + Redis). Vercel is serverless and cannot host it. Without this, `/api/aggregator/responders` returns `source:"unavailable"`/`"no_key"` and every map layer is empty (the misleading "check GOOGLE_MAPS_SERVER_KEY" notice — stale wording; the real dependency since the 2026-07 Aggregator refactor is Signals, not the direct Google key).
+The app used to run on Vercel with the Signals DPG and Python backend on Railway (Google Places sync
+timed out on Vercel, keys lived in Vercel/Railway env, bootstrap via `psql -f schema.sql` + seed
+scripts). All of that is superseded by the self-hosted stack — see "Self-hosted architecture" above
+and `SELF_HOSTED_DEPLOYMENT.md`. The lessons that still apply: `drizzle-kit push` needs a TTY (we use
+`psql -f apps/api/db/postgres/schema.sql`), `POSTGRES_*`/`REDIS_PASSWORD` are required even when URLs
+are set, and the contract-schema disk cache in the container tmpdir survives hot reloads (recreate the
+container after editing the contract).
 
-**Deploy artifacts added to the `signals-dpg` repo (uncommitted; `railway up` uploads the working dir, so they ship without a git push — that repo is a clone of `Blue-Dots-Economy/Signals-DPG`, not the user's own):**
-- `railway.json` — builds `apps/api/Dockerfile` with repo root as context.
-- `examples/schemas/road_safety/network.json` — the network contract bundled **into the image** (byte-identical copy of `transport-new/signals/road_safety.network.json`; the runner already `COPY`s `examples/` → `/app/examples`, and the loader resolves `NETWORK_CONFIG_LOCAL_FILE` against cwd `/app`). **Keep both copies in sync** if the contract ever changes.
-- `apps/api/Dockerfile` — the 4 BuildKit `--mount=type=cache,id=pnpm-store,…` lines were **removed**: Railway's **Railpack** builder rejects them (`dockerfile invalid: … missing the cacheKey prefix from its id`). They were only a build-speed optimization; the image is identical without them. (Symptom if re-added: build fails in ~2s at "Build image".)
-- `RAILWAY_DEPLOY.md` — the full env-var contract + runbook.
-- `apps/api/scripts/mint_control_room.ts` — one-off, mints the control-room key (below).
+## Secrets architecture (2026-12)
 
-**Railway API service env (Zod-validated at boot; required-with-no-default: `INSTANCE_NAME`, `INSTANCE_ENV`, `API_DOMAIN`, `AUTH_SECRET`, `SIGNALS_PII_KEY` [base64 32 bytes], `SERVED_DOMAINS`, `POSTGRES_USER/PASSWORD/DB`, `REDIS_PASSWORD`).** Gotcha: `POSTGRES_USER/PASSWORD/DB` and `REDIS_PASSWORD` are required **even when `POSTGRES_URL`/`REDIS_URL` are set** — provide all via Railway reference vars (`${{Postgres.*}}`/`${{Redis.*}}`). `API_DOMAIN=https://${{RAILWAY_PUBLIC_DOMAIN}}`. The container listens on `API_PORT=2742` (not Railway's `$PORT`) — set the service target port to 2742. Deployed URL: `https://api-production-8a86.up.railway.app`.
+| Secret | Where | Reaches browser? |
+|---|---|---|
+| `NOVITA_API_KEY`, `SARVAM_API_KEY` | `ts-backend` only | **Never** |
+| `SIGNALS_API_KEY`, `SIGNALS_REGISTRY_API_KEY`, `SIGNALS_AGG_ORG_ID` | `ts-web` server routes only | **Never** |
+| DB passwords, `SESSION_SECRET`, `WS_TICKET_SECRET`, `BACKEND_INTERNAL_TOKEN`, `EXOTEL_WS_TOKEN` | containers that need them | **Never** |
 
-**Bootstrap done against the Railway DB (from the user's Mac, `POSTGRES_URL` = Railway's `DATABASE_PUBLIC_URL`):**
-- `drizzle-kit push` (`db:push:api`) **needs an interactive TTY and can't run headless** — instead applied `apps/api/db/postgres/schema.sql` directly via `psql -f` (the idempotent bundle of all 5 sql_scripts: auth+metrics+pii+items+actions = everything `db:push` + `db:init` create).
-- `db:seed:services:api` → `aggregator-dpg` `network_service` org + registry user + key → **`SIGNALS_REGISTRY_API_KEY`** (responder-domain; domain-locks to `responder` after the bootstrap write).
-- `POST /api/v1/admin/aggregator/upsert` (with the registry key + service org as `x-acting-org-id`) → **`SIGNALS_AGG_ORG_ID`**.
-- `scripts/mint_control_room.ts` (reuses the seed script's better-auth key hashing — `sha256` base64url-unpadded) → a **control-room** user, member of the aggregator org and attributed to it (`onboarded_by_org_id`), key = **`SIGNALS_API_KEY`** (publishes `control_room` incidents; a **separate** key is required because the registry key is `responder`-domain-locked).
-- `scripts/bootstrap-aggregator.mjs` → the 58 curated/synthetic responders.
-
-**Vercel env (server-side, no `NEXT_PUBLIC_`; keys live only in Vercel/Railway, never committed):** `SIGNALS_API_URL`, `SIGNALS_REGISTRY_API_KEY`, `SIGNALS_API_KEY`, `SIGNALS_AGG_ORG_ID`, `GOOGLE_MAPS_SERVER_KEY`. The responder READ path (`fetchAllResponderItems`) only needs the URL + registry key (no acting-org); `SIGNALS_API_KEY`/`SIGNALS_AGG_ORG_ID` are for incident mirroring + the operator dashboard.
-
-**Google Places sync — the Vercel-timeout gotcha (real reported bug):** the corridor fan-out (`runGoogleSync`, 5 place types × many segments) is auto-triggered by the responders route when data is stale, but **exceeds Vercel's serverless function timeout** (`FUNCTION_INVOCATION_TIMEOUT`) — it only ever completed hospitals + police before dying, leaving mechanics/pharmacy/fuel at 0 on the deployed map (localhost is fine — no timeout). **Fix: run the exact same `runGoogleSync` once from a no-timeout environment** (a local `tsx` runner importing `@/lib/aggregator/googleSync`, with `SIGNALS_API_URL`/`SIGNALS_REGISTRY_API_KEY` pointed at Railway and `GOOGLE_MAPS_SERVER_KEY` from `.env`) → writes all ~767 responder items (incl. ~158 mechanic / ~156 pharmacy / ~151 fuel) into the Railway registry; Vercel then just reads them. It's a one-time ingestion (24h TTL). **When the TTL lapses**, Vercel re-auto-triggers and times out again *harmlessly* (last-good data is kept), but POIs won't refresh — re-run the local sync, or (long-term) move the sync to a Railway cron/worker instead of Vercel. Keep the Railway service **always-on** for demos (a cold start can trip the responders route's 5s client timeout on first load, then recovers from the last-good cache).
-
-## API Key Architecture (two keys, never mix them)
-
-| Key | Env var | Reaches browser? | Restrictions |
-|-----|---------|-----------------|--------------|
-| Browser key | `NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY` | Yes (Maps JS bundle) | HTTP referrers + Maps JavaScript API only |
-| Server key | `GOOGLE_MAPS_SERVER_KEY` | **Never** | IP addresses + Routes API, Places API (New), Geocoding API |
-
-- Server key is used **only** inside `/api/routes/*` and `/api/places/*` route handlers.
-- Never prefix the server key with `NEXT_PUBLIC_`.
-- `.env.local` is gitignored. `.env.example` (committed) has placeholder values only.
-- Keys go in `.env` or `.env.local` — both are read by Next.js on startup, restart required after changes.
-
-**Map ID:** Uses `DEMO_MAP_ID` (Google's official testing ID that enables `AdvancedMarker` without Cloud Console setup).
-
----
+All live in `~/.config/transport-sahayak/` (0700/0600) and are injected by `deploy/ts.sh`. Nothing secret
+may ever use a `NEXT_PUBLIC_` prefix, be committed, or be logged. There is no Maps key and no map ID.
 
 ## Project File Map
 
@@ -209,12 +229,13 @@ src/
     page.tsx                   — root page, renders <MapLoader />
     layout.tsx                 — HTML shell, Tailwind, metadata
     api/
-      assess/route.ts          — POST: Anthropic severity assessment
+      assess/route.ts          — POST: rule-first severity (Python engine, Novita text reading, heuristic fallback)
       severity/route.ts        — (legacy alias for assess)
       aggregator/responders/route.ts — GET: ALL responder/service data (from the Aggregator DPG)
-      aggregator/sync/route.ts       — POST: Google Places → Aggregator ingestion run
-      routes/matrix/route.ts   — POST: Routes API computeRouteMatrix (NDJSON)
-      routes/single/route.ts   — POST: Routes API computeRoutes + polyline decode
+      aggregator/sync/route.ts       — POST: OSM POIs → registry ingestion (internal token / operator)
+      routes/matrix/route.ts   — POST: OSRM table → drive-time matrix (NDJSON, same shape as before)
+      routes/single/route.ts   — POST: OSRM route → polyline + distance
+      auth/ profile/ suraksha-mitra/ ws-ticket/ geocode/ health/ — local auth, own-row data, WS tickets, Nominatim, health
 
   components/
     MapLoader.tsx              — dynamic import of MapView with ssr:false
@@ -224,12 +245,12 @@ src/
     IncidentRecord.tsx         — full incident record overlay (printable)
     report/
       ReportPanel.tsx          — three-mode incident report (SOS / Text / Voice)
-      MatchingPanel.tsx        — hospital + police matching with traffic ETAs
+      MatchingPanel.tsx        — hospital + police matching with road-network drive-time estimates
 
   hooks/
     useI18n.ts                 — useT() hook, reads from useLocaleStore
     useResponders.ts           — fetches ALL responder layers from the Aggregator DPG, LAYER_TO_PLACE_TYPE map
-    useVoiceInput.ts           — Web Speech API hook
+    useVoiceInput.ts           — /ws/voice (Saaras) streaming STT hook
 
   i18n/
     strings.ts                 — flat string map for all UI text (EN/HI/AS)
@@ -237,14 +258,14 @@ src/
   lib/
     types.ts                   — all TypeScript interfaces (AccidentReport, HospitalCandidate,
                                   RankedHospital, DispatchRecord, etc.)
-    candidates.ts              — hybrid hospital candidate set: curated + Google Places,
+    candidates.ts              — hospital candidate set: curated + OSM (both from the registry),
                                   dedup (≤500m or name token overlap), ranking by traffic + capability
     matching.ts                — rankHospitals(), rankPolice(), generateReasoning()
     dispatch.ts                — buildDispatchRecord(), formatSMSAlert()
     heuristic.ts               — rule-based severity scoring (fallback when AI key missing)
     incidentRecord.ts          — builds the full IncidentRecord text/object for the overlay
-    geocode.ts                 — Nominatim reverse geocode
-    osrm.ts                    — legacy OSRM code (kept but unused; Routes API replaced it)
+    geocode.ts                 — reverse geocode via /api/geocode/reverse (self-hosted Nominatim)
+    server/                    — db pool, auth, rateLimit, routing (OSRM provider), backend client
     dedup.ts                   — duplicate incident detection (500m / 10 min window)
 
   store/
@@ -260,14 +281,14 @@ data/                          — all seed JSON, every record has "sample": tru
   blackspots.json              — 9 synthetic accident blackspots
   potholes.json                — 12 synthetic road defects
   ambulances.json              — (legacy seed, superseded by ambulance-stations.json)
-  mechanics.json               — (legacy seed, superseded by Google Places)
+  mechanics.json               — (legacy seed, superseded by OSM POIs)
 ```
 
 ---
 
 ## MapView — Layers & Markers
 
-### Service tab (Google Places — live)
+### Service tab (OSM POIs via the registry)
 | Layer key | Color | Marker shape | Icon |
 |-----------|-------|-------------|------|
 | `HOSPITAL` | Blue `#2563eb` | Rounded square | Medical cross |
@@ -351,34 +372,33 @@ Three modes — all produce the same `AccidentReport` object:
 
 ## Hospital Matching Logic (`candidates.ts` + `MatchingPanel.tsx`)
 
-1. **Candidate set:** curated + Google-synced hospitals, both served by the Aggregator DPG (`/api/aggregator/responders?for_matching=1`; `data/hospitals.json` is an ingestion fixture only)
+1. **Candidate set:** curated + OSM-ingested hospitals, both served by the Aggregator DPG (`/api/aggregator/responders?for_matching=1`; `data/hospitals.json` is an ingestion fixture only)
 2. **Dedup:** same facility if within 500m OR name token overlap (≥2 matching words >3 chars, excluding "hospital", "medical", "centre", "center", "district")
 3. **Curated** keeps `traumaLevel`, `specialty[]`, `capabilitySource: "curated"`
-4. **Google-only** gets `traumaLevel: null`, `capabilitySource: "unverified"`, shows "⚠ Unverified" pill in UI
+4. **OSM-only** gets `traumaLevel: null`, `capabilitySource: "unverified"`, shows "⚠ Unverified" pill in UI
 5. **Shortlist:** sort ALL candidates by haversine distance → keep nearest 10
-6. **Route Matrix:** one batch call → `TRAFFIC_AWARE` drive times
+6. **Route Matrix:** one OSRM table call → road-network drive times (no traffic)
 7. **Rank:** score = `1000 - durationMin + capabilityBonus + specialtyMatches×30`
    - `capabilityBonus`: −50 unverified, +200/+100/+50 for L1/L2/L3 trauma at severity ≥ 4
-8. **Display:** top 3 with live drive times; beds greyed "Awaiting capacity feed" (never fabricated)
-9. **Route polyline:** drawn for #1 hospital + nearest police via `computeRoutes`
+8. **Display:** top 3 with road-network drive-time estimates; beds greyed "Awaiting capacity feed" (never fabricated)
+9. **Route polyline:** drawn for #1 hospital + nearest police via OSRM `route`
 
 ---
 
 ## ETA Label — exact wording (never deviate)
 
 ```
-Est. drive time from [Facility Name], current traffic — vehicle leaving now
+Est. drive time from [Facility Name], road-network estimate (no live traffic) — vehicle leaving now
 ```
 
-This describes a hypothetical drive time if a vehicle left the facility now. It does NOT imply dispatch, tracking, or arrival.
+This describes a hypothetical drive time if a vehicle left the facility now, from OSRM's road network
+with typical speeds. It does NOT imply dispatch, tracking, arrival, or knowledge of current traffic.
 
 Route legend in MatchingPanel:
 ```
-Est. drive time from facility, current traffic — vehicle leaving now.
+Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now.
 We do not track ambulances or police vehicles.
 ```
-
----
 
 ## i18n
 
@@ -411,73 +431,32 @@ Event log entry types: `incident_received`, `duplicate_check`, `assessment_compl
 | Potholes | 12 synthetic defects | Assam PWD portal or crowdsourced feed |
 | Hospital beds | "Awaiting capacity feed" shown | Hospital FHIR endpoint or NHM aggregator |
 | Dispatch delivery | Message text logged only | SMS gateway (BSNL/TRAI sender ID) + delivery callback |
-| Authentication | None | Role-based access (operator / supervisor / read-only) |
+| Live traffic | None (OSRM free-flow estimates) | A licensed traffic feed behind `src/lib/server/routing.ts` |
 | Persistent state | Zustand in-memory | PostgreSQL append-only events table |
 
 ---
 
 ## Environment Variables
 
-```bash
-# Required for AI severity assessment (falls back to heuristic if missing/invalid)
-ANTHROPIC_API_KEY=sk-ant-api03-...
-
-# Required for map tiles (app won't render map without this)
-NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY=AIza...
-
-# Required for Places + Routes (app degrades gracefully: straight-line ranking, no polylines)
-GOOGLE_MAPS_SERVER_KEY=AIza...
-```
-
-Put these in `.env` or `.env.local` — both work in Next.js. Restart the dev server after any change. Never prefix the server key with `NEXT_PUBLIC_`.
-
-**Python voice-dispatcher backend (`app.py` — Railway, not Vercel):** set these on the Railway service (or repo-root `.env` for local `uvicorn app:app`), never on Vercel — the browser never talks to Sarvam or Vertex directly, only to this backend's WebSocket.
-
-```bash
-# Hindi dispatcher only (severity_engine/dispatcher_hindi.py + sarvam_speech.py)
-SARVAM_API_KEY=              # dashboard.sarvam.ai
-SARVAM_STT_MODEL=saaras-v3
-SARVAM_TTS_MODEL=bulbul-v3
-SARVAM_TTS_SPEAKER=shubh     # male voice, per user preference -- keep dispatcher_hindi.py's grammar (पुल्लिंग/स्त्रीलिंग) in sync with whichever gender is set here
-SARVAM_TTS_PACE=1.1          # tuned by iterative user feedback (1.0 -> 1.15 -> 1.3 -> 1.2 -> 1.1); pace confirmed a real, functioning param via earlier live testing -- don't burn API credits re-verifying it
-SARVAM_TTS_TEMPERATURE=0.7   # real, documented Bulbul v3 param (no pitch/loudness/SSML support)
-SARVAM_TTS_MIN_BUFFER_CHARS=50   # lower = faster time-to-first-audio-chunk, less prosody smoothing
-SARVAM_TTS_MAX_CHUNK_CHARS=150
-SARVAM_STT_INTERRUPT_MIN_FRAMES=   # optional; raise only if echo (no headphones) false-triggers barge-in
-HINDI_LATENCY_LOG=true       # per-turn [latency] breakdown in server logs
-GEMINI_TEXT_MODEL=gemini-2.5-flash   # plain generate_content, NOT Gemini Live; gemini-2.0-flash 404s on this Vertex project/region; flash-lite was tried and rejected (empty responses + a role-validation 400 in testing)
-
-# English dispatcher only (severity_engine/dispatcher_live.py) — unaffected by the above
-GEMINI_LIVE_MODEL=gemini-live-2.5-flash-native-audio
-VERTEX_AI_LOCATION=us-central1
-GEMINI_LIVE_VOICE_NAME=Sulafat   # FEMALE, "Warm" -- pinned, not left at the API's unset/undocumented default -- see _ENGLISH_VOICE_NAME's comment; matches ENGLISH_TTS_VOICE_NAME below by design
-
-# English closing briefing only (severity_engine/english_briefing.py) — Gemini Live
-# no longer speaks the briefing at all (see "Post-submission closing briefing" /
-# Round 6); Hindi is unaffected by all of these.
-ENGLISH_BRIEFING_TEXT_MODEL=gemini-2.5-flash   # plain generate_content (Vertex), NOT Gemini Live
-ENGLISH_BRIEFING_FLASH_TIMEOUT_S=8
-ENGLISH_BRIEFING_FLASH_MAX_TOKENS=800
-ENGLISH_TTS_LANGUAGE_CODE=en-US   # USA accent, to match Gemini Live's own observed accent -- NOT en-IN (locale is voice-tied for Google Cloud TTS, unlike Gemini Live's language_code)
-ENGLISH_TTS_VOICE_NAME=en-US-Neural2-C   # FEMALE, en-US, Neural2 (proven-available tier) -- re-verified live against Google's current voice-list docs for this change; don't switch back to an unverified voice ID
-ENGLISH_TTS_SPEAKING_RATE=1.0
-ENGLISH_TTS_PITCH=0.0
-ENGLISH_TTS_TIMEOUT_S=10
-# Requires the Cloud Text-to-Speech API enabled for this project's service
-# account (separate toggle from Vertex AI/Gemini in the Cloud console) --
-# NOT independently verified live in the environment this was built in; see
-# english_briefing.py's synthesize_speech docstring before relying on this.
-
-# Shared Vertex AI / Speech-to-Text credentials (English Live + Flash, Hindi
-# text-Gemini, Chirp STT) — Google Cloud Text-to-Speech reuses the SAME
-# service account (a separate credentials object, since it's a different
-# client library) via this same variable, not a new one.
-GOOGLE_SERVICE_ACCOUNT_JSON_BASE64=   # or GOOGLE_SERVICE_ACCOUNT_JSON, or a local file for dev — see google_credentials.py
-```
-
----
+See `.env.example` (reference) and `deploy/config/{web,backend,signals}.env` (committed, non-secret
+production config). Secrets: `~/.config/transport-sahayak/{secrets,generated,signals-keys}.env`.
+Key knobs: `NOVITA_MODEL_<TASK>` (VOICE_HI/VOICE_EN/VOICE_AS/CHAT/SEVERITY/EXTRACT/CLEAN),
+`NOVITA_FALLBACK_MODEL[_<TASK>]`, `NOVITA_REASONING_EFFORT=none`, `VOICE_LLM_TIMEOUT_S`,
+`VOICE_LLM_ATTEMPTS`, `SARVAM_TTS_SPEAKER` (`shubh`, Hindi — keep the Hindi prompt's masculine grammar
+in sync), `SARVAM_TTS_SPEAKER_EN` (`priya`), `SARVAM_TTS_PACE=1.1`, `SARVAM_TTS_TEMPERATURE=0.7`,
+`SARVAM_TTS_MIN_BUFFER_CHARS=50`, `SARVAM_TTS_MAX_CHUNK_CHARS=150`, `ASSAMESE_TTS=auto`,
+`HINDI_FILLER=false`, `HINDI_LATENCY_LOG=true`, `WS_AUTH=on`, `EXOTEL_ENABLED=true`.
+The Sarvam tuning history in the Hindi section above (pace iterations, voice/gender) still applies.
 
 ## Citizen + Volunteer Accounts (Phase 1)
+
+> **2026-12:** everything below about Supabase (browser client, RLS, `supabase/migrations`, Management
+> API, `mailer_autoconfirm`) is HISTORICAL. Accounts now live in local PostgreSQL
+> (`db/migrations/0001_init.sql`, tables `app_users`, `app_sessions`, `profiles`, `suraksha_mitra`, …)
+> behind `/api/auth/*`, `/api/profile`, `/api/suraksha-mitra`, with ownership enforced server-side.
+> Operators are no longer an email allowlist: the role is stored on the user and only
+> `deploy/ts.sh create-user` can grant it. The UX (gate, guest mode, onboarding, Suraksha Mitra
+> location + radius, registry mirroring, privacy rules) is unchanged.
 
 Email/password accounts with two user-owned datasets, added 2026-07. **Client-only auth** — the app is an `ssr:false` SPA, so there is NO `@supabase/ssr`, no middleware, no server auth routes. Authenticated users read/write their **own** rows directly from the browser, scoped by RLS.
 
@@ -499,10 +478,13 @@ Email/password accounts with two user-owned datasets, added 2026-07. **Client-on
 
 ---
 
-## Degraded Mode (missing keys)
+## Degraded Mode (missing keys / services)
 
-| Missing key | Degradation |
+| Missing | Degradation |
 |-------------|-------------|
-| `NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY` | Blank map area, all other features work |
-| `GOOGLE_MAPS_SERVER_KEY` | Places markers hidden; hospital ranking uses straight-line distance; no polylines; amber notice shown |
-| `ANTHROPIC_API_KEY` (or invalid) | Severity uses rule-based heuristic; amber "Heuristic fallback" card shown — this is normal and by design |
+| `NOVITA_API_KEY` / Novita down | Severity = rules + explicit flags (`llmUsed:false`); chat gives deterministic replies; voice says it hit a technical problem |
+| `SARVAM_API_KEY` / Sarvam down | No voice (STT/TTS); chat and the rest of the app unaffected |
+| Bulbul `as-IN` (beta-gated) | Assamese replies as on-screen text (`tts_text`) |
+| Signals keys / DPG down | Responder layers empty (`source:"no_key"`/`"unavailable"`, last-good cache if any); mirroring is a no-op |
+| OSRM down | Matching falls back to straight-line ranking, no polylines (labelled) |
+| Nominatim down | Pins show coordinates instead of an address |

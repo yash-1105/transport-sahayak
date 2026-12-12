@@ -6,10 +6,10 @@ Next.js app (a separate deployment), reachable from here only over HTTP. So thes
 functions call the app's OWN real endpoints (the same ones the browser uses):
 
   * responder data   -> GET  {APP_BASE_URL}/api/aggregator/responders
-  * drive-time ETA   -> POST {APP_BASE_URL}/api/routes/matrix  (traffic-aware Google
-                        Routes — the SAME source the browser uses for hospital/police)
+  * drive-time ETA   -> POST {APP_BASE_URL}/api/routes/matrix  (self-hosted OSRM road
+                        network, no live traffic — the SAME source the browser uses)
   * complaint record -> POST {APP_BASE_URL}/api/potholes
-  * forward geocode  -> Nominatim (the same service the app's reverseGeocode uses)
+  * forward geocode  -> self-hosted Nominatim (the same instance the app's reverseGeocode uses)
 
 The only local computation is nearest-by-distance selection + the app's own
 haversine ETA formula for the synthetic ambulance/fire/tow posts (which have no
@@ -55,6 +55,9 @@ async def _send(method: str, url: str, *, params: Optional[dict] = None,
     EXOTEL_HTTP_RETRIES (see config.py)."""
     attempts = config.HTTP_RETRIES + 1
     reason = "unknown"
+    if config.BACKEND_INTERNAL_TOKEN and url.startswith(config.APP_BASE_URL):
+        # Trusted server-to-server caller (see config.BACKEND_INTERNAL_TOKEN).
+        headers = {**(headers or {}), "x-internal-token": config.BACKEND_INTERNAL_TOKEN}
     t0 = time.monotonic()
     for i in range(attempts):
         try:
@@ -84,14 +87,14 @@ async def _send(method: str, url: str, *, params: Optional[dict] = None,
 # haversineEtaMinutes(km, speed) = (km / speed) * 60 + EMERGENCY_ETA_BUFFER_MIN.
 # Per-vehicle speeds match matching.ts (ambulance/fire 40, towing 50). The browser
 # uses THIS same haversine for ambulance/fire/tow (no route for synthetic posts)
-# and prefers Google Routes for hospital/police — so we do the same (route_eta
+# and prefers the routing provider (/api/routes/matrix, OSRM) for hospital/police — so we do the same (route_eta
 # below, haversine fallback). One formula, expressed once per language boundary.
 _SPEED_KMPH = {"ambulance": 40.0, "fire": 40.0, "tow": 50.0, "hospital": 40.0, "police": 40.0}
 _ETA_BUFFER_MIN = 3
-_ROUTE_ETA_TYPES = {"hospital", "police"}  # the app uses live Google Routes for these
+_ROUTE_ETA_TYPES = {"hospital", "police"}  # the app uses road-network routing for these
 
 # facility_type -> which responder collection in /api/aggregator/responders.
-# Registry types come from the top-level arrays; mechanic/fuel from Google POIs
+# Registry types come from the top-level arrays; mechanic/fuel from registry POIs
 # under `places` (car_repair / gas_station) — exactly the browser's mapping.
 _REGISTRY_KEY = {
     "hospital": "hospitals", "ambulance": "ambulanceStations", "fire": "fireStations",
@@ -115,7 +118,7 @@ def _haversine_eta_minutes(distance_km: float, facility_type: str) -> int:
 
 
 async def route_eta_minutes(origin: tuple[float, float], destination: tuple[float, float]) -> Optional[int]:
-    """Reuse the app's REAL traffic-aware Google Routes ETA (/api/routes/matrix,
+    """Reuse the app's REAL road-network ETA (/api/routes/matrix, self-hosted OSRM,
     single origin) — the SAME drive-time source the browser uses for hospital /
     police. Returns whole minutes, or None if routes is unavailable (no server key,
     error, empty) so the caller falls back to haversine exactly as the browser does."""
@@ -134,7 +137,7 @@ async def route_eta_minutes(origin: tuple[float, float], destination: tuple[floa
 async def _eta_for(facility_type: str, facility_point: tuple[float, float],
                    incident_point: tuple[float, float], distance_km: float) -> int:
     """One ETA number, sourced exactly as the browser sources it for this type:
-    live Google Routes for hospital/police (haversine fallback), the app's per-type
+    road-network routing for hospital/police (haversine fallback), the app's per-type
     haversine for the synthetic ambulance/fire/tow posts."""
     if facility_type in _ROUTE_ETA_TYPES:
         eta = await route_eta_minutes(facility_point, incident_point)
@@ -170,35 +173,6 @@ def _clean_landmark(text: str) -> str:
     return " ".join(kept).strip()
 
 
-# Google Places Text Search (New) — the SAME server key the app uses. Far better
-# than Nominatim at Indian business / colloquial landmark queries ("Ganeshguri
-# flyover", "फेंसी बाज़ार", "GS Road Ulubari"). Biased (softly) to the Guwahati metro.
-_PLACES_TEXT_URL = "https://places.googleapis.com/v1/places:searchText"
-_PLACES_BIAS = {"rectangle": {"low": {"latitude": 25.9, "longitude": 91.4},
-                              "high": {"latitude": 26.35, "longitude": 92.1}}}
-
-
-async def _google_geocode(q: str) -> Optional[dict]:
-    key = config.GOOGLE_MAPS_SERVER_KEY
-    if not key or len(q) < 3:
-        return None
-    body = {"textQuery": q, "locationBias": _PLACES_BIAS, "maxResultCount": 1, "regionCode": "IN"}
-    headers = {"Content-Type": "application/json", "X-Goog-Api-Key": key,
-               "X-Goog-FieldMask": "places.location,places.displayName,places.formattedAddress"}
-    data = await _send("POST", _PLACES_TEXT_URL, json=body, headers=headers, label="places")
-    if not isinstance(data, dict):
-        return None
-    places = data.get("places") or []
-    if not places:
-        return None
-    loc = places[0].get("location") or {}
-    lat, lng = loc.get("latitude"), loc.get("longitude")
-    if lat is None or lng is None:
-        return None
-    label = places[0].get("formattedAddress") or (places[0].get("displayName") or {}).get("text") or q
-    return {"lat": float(lat), "lng": float(lng), "label": str(label)[:120]}
-
-
 async def _nominatim_geocode(q: str) -> Optional[dict]:
     if len(q) < 3:
         return None
@@ -217,8 +191,9 @@ async def _nominatim_geocode(q: str) -> Optional[dict]:
 async def geocode_landmark(text: str) -> Optional[dict]:
     """Forward-geocode an APPROXIMATE spoken location to {lat,lng,label}, or None.
     Tries the filler-stripped place name first (so a full spoken sentence resolves),
-    then the raw text; and for each, Google Places Text Search FIRST (best for Indian
-    landmarks/businesses), then Nominatim as a keyless fallback. Deliberately
+    then the raw text, against the stack's SELF-HOSTED Nominatim (regional OSM
+    import; Google Places Text Search was removed in the 2026-12 migration —
+    weaker for colloquial business names, see SELF_HOSTED_DEPLOYMENT.md). Deliberately
     approximate — an area/landmark centroid is enough; we never demand an address."""
     raw = (text or "").strip()
     candidates: list[str] = []
@@ -227,17 +202,16 @@ async def geocode_landmark(text: str) -> Optional[dict]:
         candidates.append(cleaned)
     if len(raw) >= 3 and raw.lower() != cleaned.lower():
         candidates.append(raw)
-    for geocoder in (_google_geocode, _nominatim_geocode):
-        for q in candidates:
-            hit = await geocoder(q)
-            if hit:
-                return hit
+    for q in candidates:
+        hit = await _nominatim_geocode(q)
+        if hit:
+            return hit
     return None
 
 
 async def fetch_responders() -> Optional[dict]:
     """GET the app's /api/aggregator/responders — the SAME payload the browser's
-    useResponders consumes (registry arrays + Google `places`)."""
+    useResponders consumes (registry arrays + registry POIs under `places`)."""
     data = await _send("GET", f"{config.APP_BASE_URL}/api/aggregator/responders", label="responders")
     return data if isinstance(data, dict) else None
 
@@ -264,7 +238,7 @@ async def nearest_facility(responders: dict, facility_type: str, point: tuple[fl
                            capability: str = "") -> Optional[dict]:
     """Nearest facility of a type + a labelled drive-time estimate, from the app's
     own data and ETA logic. Mirrors ReportPanel.handleFacilityQuery (registry types
-    + Google POIs, trauma preference for hospitals). Returns the browser `facility`
+    + registry POIs, trauma preference for hospitals). Returns the browser `facility`
     shape: {name, contactNumber, distanceKm, etaMinutes, note}."""
     ft = (facility_type or "").lower()
     cands = _candidates(responders, ft)

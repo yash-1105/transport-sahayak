@@ -12,6 +12,7 @@
 // its candidates from the Aggregator in the first place.
 
 import { NextRequest, NextResponse } from "next/server";
+import { rateLimit } from "@/lib/server/rateLimit";
 import {
   SIGNALS_INCIDENT_DOMAIN,
   SIGNALS_INCIDENT_TYPE,
@@ -43,6 +44,8 @@ async function resolveTargetItemId(facilityId: string): Promise<string | null> {
 }
 
 export async function POST(req: NextRequest) {
+  const limited = rateLimit(req, "signals-dispatch", 40, 600_000);
+  if (limited) return limited;
   const { itemId, dispatch, assessedSeverity, googlePlaceId } = (await req.json()) as {
     itemId: string;
     dispatch: DispatchRecord;
@@ -84,7 +87,11 @@ export async function POST(req: NextRequest) {
           item_domain: SIGNALS_RESPONDER_DOMAIN,
           item_type: SIGNALS_RESPONDER_TYPE,
           item_id: targetItemId,
-          item_instance_url: process.env.SIGNALS_API_URL ?? "http://localhost:2742",
+          // The responder instance's identity as DECLARED in the network
+          // contract (signals/road_safety.network.json → instances[]), which
+          // Signals validates and calls back. Distinct from SIGNALS_API_URL
+          // (how this app reaches the API over the Docker network).
+          item_instance_url: process.env.SIGNALS_INSTANCE_URL ?? "http://localhost:2742",
         },
         requirements_snapshot: dispatchToSnapshot(dispatch, assessedSeverity, googlePlaceId ?? null),
       },

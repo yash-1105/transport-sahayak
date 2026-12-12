@@ -32,9 +32,9 @@ async function postJson<T>(url: string, body: unknown): Promise<T | null> {
   }
 }
 
-// Volunteer ("Suraksha Mitra") registration mirror. Called after the Supabase
+// Volunteer ("Suraksha Mitra") registration mirror. Called after the PostgreSQL
 // save succeeds; never awaited by the form, always ends in .catch(). A Signals
-// outage silently no-ops — the Supabase record is the source of truth. On a
+// outage silently no-ops — the PostgreSQL record is the source of truth. On a
 // successful mirror, nudge the Network dashboard so the new responder shows up.
 export interface VolunteerMirror {
   userId: string;

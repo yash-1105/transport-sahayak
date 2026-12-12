@@ -2,8 +2,12 @@
 // (key + acting-org stay server-side).
 
 import { NextRequest, NextResponse } from "next/server";
+import { requireOperator } from "@/lib/server/auth";
 
 export async function GET(req: NextRequest) {
+  // Operator-only Network dashboard — enforced server-side (2026-12).
+  const op = await requireOperator(req);
+  if (op instanceof NextResponse) return op;
   const key = process.env.SIGNALS_API_KEY;
   const orgId = process.env.SIGNALS_AGG_ORG_ID;
   if (!key || !orgId) {

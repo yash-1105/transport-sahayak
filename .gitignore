@@ -52,3 +52,6 @@ __pycache__/
 supabase/.temp/
 supabase/.branches/
 .env*
+
+# MapLibre worker (copied from node_modules by scripts/copy-map-worker.mjs)
+/public/map/maplibre-gl-worker.mjs

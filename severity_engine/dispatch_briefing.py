@@ -1,10 +1,11 @@
 """
 dispatch_briefing.py — the post-submission closing sequence shared by BOTH
-voice dispatchers (English Gemini Live in dispatcher_live.py, and the Hindi
-Saaras→Gemini→Bulbul pipeline in dispatcher_hindi.py).
+voice dispatchers (English / Hindi / Assamese, all on the shared
+Saaras→Novita→Bulbul pipeline in dispatcher_hindi.py since the 2026-12
+self-hosted migration) and the text chat (channel="chat").
 
 After submit_incident, the browser dashboard runs its EXISTING matching flow
-(MatchingPanel.tsx: Places + Routes API + the ambulance/fire/towing station
+(MatchingPanel.tsx: registry responders + road-network routing + the ambulance/fire/towing station
 ETA cards) and sends the same numbers it is already displaying back over the
 dispatcher WebSocket as one {"type": "dispatch_update", "services": {...}}
 frame. Nothing in this module computes an ETA — it only turns those
@@ -281,7 +282,7 @@ def _responder_facts_hi(services: Optional[dict]) -> list:
 # ETA minutes are left as digits in the instruction and the reasoning model is
 # told to speak them AS ASSAMESE WORDS (see the as-IN lang_note) — the same
 # approach English already uses, so no error-prone hand-written Assamese number
-# table is introduced here. ElevenLabs eleven_v3 (the as-IN TTS) receives only
+# table is introduced here. The as-IN TTS (Bulbul as-IN) receives only
 # the model's Assamese-word output, never a bare digit.
 def _responder_facts_as(services: Optional[dict]) -> list:
     facts = []
@@ -375,7 +376,10 @@ _CLOSING_AS = [
 ]
 
 
-# ── English no longer uses this module for delivery (2026-07) ─────────────────
+# ── Historical note (superseded 2026-12) ──────────────────────────────────────
+# Since the 2026-12 self-hosted migration English voice delivers its briefing
+# through build_briefing_instruction (below) exactly like Hindi — the Gemini
+# Live / Gemini Flash / Google TTS mechanisms described next were deleted.
 # History: build_unified_briefing (and, before it, build_briefing_segments)
 # used to build the text handed to Gemini LIVE as a synthetic turn -- see
 # CLAUDE.md's Rounds 1-5 for the full saga of native-audio generation-length
@@ -497,7 +501,16 @@ def build_briefing_instruction(state, services: Optional[dict], language_code: s
             "अतिरिक्त शब्द नहीं। जहाँ स्वाभाविक हो, दो सेवाओं को एक ही छोटे वाक्य में जोड़ दें। पूरी बात तेज़ी "
             "से, गर्मजोशी से, पर बहुत कम शब्दों में पूरी करें। "
             if hindi
-            else "Speak in natural, warm English as before. "
+            else (
+                "Speak in natural, warm, simple spoken Indian English as before (your words are read "
+                "aloud by text-to-speech: no lists, no markdown). "
+                # Same phone-call brevity rule as the Hindi branch (English voice
+                # now shares the Sarvam pipeline -- self-hosted migration 2026-12).
+                "Be very brief -- this is a phone call and the caller is in an emergency. Say each "
+                "service, each safety instruction and each closing point in ONE short clause -- no "
+                "repetition, no preamble, no extra words; join two services in one short sentence "
+                "where natural. "
+            )
         )
 
     return (

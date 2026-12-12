@@ -1,12 +1,12 @@
 fastapi>=0.110
 uvicorn[standard]>=0.29
 pydantic>=2.6
-google-generativeai>=0.7
 scikit-learn>=1.4
-google-cloud-speech>=2.26
-google-cloud-texttospeech>=2.16
-google-genai>=1.0
+# Sarvam Saaras/Bulbul streaming clients (sarvam_speech.py) — raw WebSockets.
 websockets>=13
-# Exotel integration (integrations/exotel): server-side reuse of the app's own
-# API routes (responders, potholes) + Nominatim geocoding for phone-call location.
+# Novita (OpenAI-compatible) reasoning client (llm_reasoning.py), Sarvam REST
+# probe, and the Exotel integration's calls to the app's own API routes +
+# the self-hosted Nominatim.
 httpx>=0.27
+# No Google Cloud / Gemini / Vertex / ElevenLabs SDKs since the 2026-12
+# self-hosted migration (Novita + Sarvam are the only external AI providers).

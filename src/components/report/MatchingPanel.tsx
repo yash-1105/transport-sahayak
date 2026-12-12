@@ -118,10 +118,10 @@ function HospitalCard({ ranked, isTop }: { ranked: RankedHospital; isTop: boolea
         {hasTraffic ? (
           <>
             <span style={{ display: "block", fontSize: 14, fontWeight: 700, color: C.blue }}>{Math.round(ranked.roadDurationMin!)} min</span>
-            <span style={{ display: "block", fontSize: 11.5, color: C.muted }}>{ranked.roadDistanceKm!.toFixed(1)} km · current traffic</span>
+            <span style={{ display: "block", fontSize: 11.5, color: C.muted }}>{ranked.roadDistanceKm!.toFixed(1)} km · road estimate, no live traffic</span>
           </>
         ) : (
-          <span style={{ fontSize: 11.5, color: C.faint, fontStyle: "italic" }}>Traffic data unavailable</span>
+          <span style={{ fontSize: 11.5, color: C.faint, fontStyle: "italic" }}>Road routing unavailable</span>
         )}
       </span>
     </div>
@@ -139,7 +139,7 @@ function PoliceCard({ ps }: { ps: NearestPolice }) {
         {hasTraffic ? (
           <><b style={{ color: C.blue }}>{Math.round(ps.roadDurationMin!)} min</b> · {ps.roadDistanceKm!.toFixed(1)} km</>
         ) : (
-          <span style={{ color: C.faint, fontStyle: "italic" }}>Traffic data unavailable</span>
+          <span style={{ color: C.faint, fontStyle: "italic" }}>Road routing unavailable</span>
         )}
         {ps.station.phone && (
           <> · <a href={`tel:${ps.station.phone}`} style={{ color: C.blue }}>{ps.station.phone}</a></>
@@ -244,7 +244,7 @@ function EtaCountdownCard({
             <span style={{ fontWeight: 500, color: soft.sub }}> · {subtitle}</span>
           </div>
           <div style={{ fontSize: 12.5, color: soft.sub, marginTop: 2 }}>
-            ~{Math.round(etaMinutes)} min · {distanceKm.toFixed(1)} km — {source === "road" ? "based on current road distance" : `straight-line estimate (${cfg.speedKmph} km/h)`}
+            ~{Math.round(etaMinutes)} min · {distanceKm.toFixed(1)} km — {source === "road" ? "road-network estimate, no live traffic" : `straight-line estimate (${cfg.speedKmph} km/h)`}
           </div>
         </div>
         <div className="text-right flex-none">
@@ -765,7 +765,7 @@ export default function MatchingPanel({
         });
         if (res.ok) {
           const data = await res.json();
-          if (data.source === "google" && Array.isArray(data.results)) {
+          if (data.source !== "no_key" && Array.isArray(data.results) && data.results.length > 0) {
             trafficResults = data.results as TrafficResult[];
             usedTraffic = true;
           }
@@ -1011,7 +1011,7 @@ export default function MatchingPanel({
             done={phasesDone.has("fetching_places")}
           />
           <LoadingStep
-            label="Computing traffic-aware drive times (Routes API)…"
+            label="Computing road-network drive times (OSRM)…"
             done={phasesDone.has("computing_matrix")}
           />
           <LoadingStep
@@ -1087,7 +1087,7 @@ export default function MatchingPanel({
           <div className="flex items-baseline" style={{ gap: 8, padding: "0 2px 8px" }}>
             <span style={{ ...CAPS, flex: 1 }}>Matched hospitals</span>
             <span style={{ fontSize: 11, color: C.faint }}>
-              {routeSource === "traffic" ? "traffic time · trauma · specialty" : "proximity · trauma · specialty"}
+              {routeSource === "traffic" ? "drive time · trauma · specialty" : "proximity · trauma · specialty"}
             </span>
           </div>
 
@@ -1100,11 +1100,11 @@ export default function MatchingPanel({
           {/* Source note */}
           {routeSource === "traffic" ? (
             <div style={{ fontSize: 11.5, color: C.greenSoftText, background: C.greenSoftBg, border: `1px solid ${C.greenSoftBorder}`, borderRadius: 9, padding: "8px 12px", marginTop: 8 }}>
-              ✓ Drive times from Routes API — current traffic, vehicle leaving now. We do not track ambulances.
+              ✓ Drive times from OSRM road network — estimate with no live traffic, vehicle leaving now. We do not track ambulances.
             </div>
           ) : routeSource === "straight_line" ? (
             <div style={{ fontSize: 11.5, color: C.saffronSoftText, background: C.saffronSoftBg, border: `1px solid ${C.saffronSoftBorder}`, borderRadius: 9, padding: "8px 12px", marginTop: 8 }}>
-              ⚠ Traffic routing unavailable — ranked by straight-line distance. Set GOOGLE_MAPS_SERVER_KEY for live drive times.
+              ⚠ Road routing unavailable — ranked by straight-line distance. Check the OSRM routing service.
             </div>
           ) : null}
         </div>

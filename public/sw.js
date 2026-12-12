@@ -26,12 +26,13 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Never intercept API calls or Google Maps/Places requests
+  // Never intercept API calls, non-GETs, or the self-hosted map assets
+  // (PMTiles are read with HTTP range requests).
   if (
+    request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
-    url.hostname.includes('google') ||
-    url.hostname.includes('googleapis') ||
-    url.hostname.includes('nominatim')
+    url.pathname.startsWith('/map/')
   ) {
     return;
   }

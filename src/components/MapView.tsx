@@ -2,20 +2,22 @@
 
 import React, { useState, useMemo, useCallback, useEffect, useRef, type ReactNode } from "react";
 import {
-  APIProvider,
+  MapProvider,
   Map,
   AdvancedMarker,
   InfoWindow,
   Polyline,
-} from "@vis.gl/react-google-maps";
-import { useMap } from "@vis.gl/react-google-maps";
+  Circle,
+  useMap,
+  type MapApi,
+} from "@/components/map/maplibre";
 import { useRoutingStore, type SimulatedVehicleKind } from "@/store/routingStore";
 import { useEventLog } from "@/store/eventLog";
 import TimelinePanel from "@/components/TimelinePanel";
 import AuthControl from "@/components/auth/AuthControl";
 import LanguageSwitcher from "@/components/LanguageSwitcher";
 import SafetyProfileSheet from "@/components/auth/SafetyProfileSheet";
-import { useIsOperator, useAuthStore, isOperatorEmail } from "@/store/authStore";
+import { useIsOperator, useAuthStore, isOperatorUser } from "@/store/authStore";
 import InstallPWA from "@/components/InstallPWA";
 import IncidentRecord from "@/components/IncidentRecord";
 import { useT, useBilingual } from "@/hooks/useI18n";
@@ -597,13 +599,13 @@ interface MarkerInfo {
   content: React.ReactNode;
 }
 
-// Lifts the live google.maps.Map instance (and current centre) up to MapView so
+// Lifts the live map instance (and current centre) up to MapView so
 // the floating panel's list rows can pan/zoom the map. Renders nothing.
 function MapHandle({
   onMap,
   onCenter,
 }: {
-  onMap: (m: google.maps.Map | null) => void;
+  onMap: (m: MapApi | null) => void;
   onCenter: (c: { lat: number; lng: number }) => void;
 }) {
   const map = useMap();
@@ -621,15 +623,15 @@ function MapHandle({
   return null;
 }
 
-// Coverage-zone circle for the selected volunteer (imperative google.maps.Circle
-// via useMap — same pattern as AccidentDensityLayer). Saffron to match the
+// Coverage-zone circle for the selected volunteer (imperative Circle via
+// useMap — same pattern as AccidentDensityLayer). Saffron to match the
 // volunteer layer; purely a visual of the registered coverage radius.
 function VolunteerZoneCircle({ zone }: { zone: { lat: number; lng: number; radiusKm: number } }) {
   const map = useMap();
-  const circleRef = useRef<google.maps.Circle | null>(null);
+  const circleRef = useRef<Circle | null>(null);
   useEffect(() => {
     if (!map) return;
-    circleRef.current = new google.maps.Circle({
+    circleRef.current = new Circle({
       map,
       center: { lat: zone.lat, lng: zone.lng },
       radius: zone.radiusKm * 1000,
@@ -665,13 +667,12 @@ type Tab = "SERVICES" | "ACCIDENTS" | "NETWORK";
 export default function MapView() {
   const t = useT();
   const { showHindi } = useBilingual();
-  const browserKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY ?? "";
 
   // An operator who signed in via the operator/admin door (launchIntent
   // "dashboard") lands straight on the Network dispatch dashboard; everyone else
   // opens on Services.
   const [tab, setTab] = useState<Tab>(() =>
-    useAuthStore.getState().launchIntent === "dashboard" && isOperatorEmail(useAuthStore.getState().user?.email)
+    useAuthStore.getState().launchIntent === "dashboard" && isOperatorUser(useAuthStore.getState().user)
       ? "NETWORK"
       : "SERVICES"
   );
@@ -732,7 +733,7 @@ export default function MapView() {
     () => !(typeof window !== "undefined" && window.matchMedia("(max-width: 640px)").matches)
   );
   const [searchQuery, setSearchQuery] = useState("");
-  const [mapInstance, setMapInstance] = useState<google.maps.Map | null>(null);
+  const [mapInstance, setMapInstance] = useState<MapApi | null>(null);
   const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number }>(CORRIDOR_CENTER);
 
   const mapRoutes = useRoutingStore((s) => s.routes);
@@ -986,22 +987,7 @@ export default function MapView() {
     []
   );
 
-  // ── Missing browser key guard ──────────────────────────────────────────────
 
-  if (!browserKey) {
-    return (
-      <div className="flex h-[100dvh] items-center justify-center bg-gray-100 p-8">
-        <div className="bg-white rounded-xl border border-amber-300 shadow p-6 max-w-md text-center">
-          <p className="text-sm font-semibold text-gray-900 mb-1">Google Maps key not configured</p>
-          <p className="text-xs text-gray-500 mb-3">
-            Set <code className="bg-gray-100 px-1 rounded">NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY</code> in{" "}
-            <code className="bg-gray-100 px-1 rounded">.env.local</code>, then restart the dev server.
-          </p>
-          <p className="text-xs text-amber-700">See <strong>SETUP.md</strong> for key creation instructions.</p>
-        </div>
-      </div>
-    );
-  }
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -1074,7 +1060,7 @@ export default function MapView() {
 
       {/* ── Map / dashboard area ───────────────────────────────────────────── */}
       <main className="relative flex-1 overflow-hidden">
-      <APIProvider apiKey={browserKey}>
+      <MapProvider>
         <Map
           mapId="DEMO_MAP_ID"
           defaultCenter={CORRIDOR_CENTER}
@@ -1227,8 +1213,7 @@ export default function MapView() {
           {/* ── Route polylines ───────────────────────────────────────────── */}
           {mapRoutes.map((route) => {
             // Police route has dashArray set — render thinner + semi-transparent
-            // to distinguish from the solid hospital route without relying on
-            // the `icons` prop (which @vis.gl/react-google-maps silently ignores).
+            // to distinguish from the solid hospital route.
             const isSecondary = Boolean(route.dashArray);
             return (
               <Polyline
@@ -1286,7 +1271,7 @@ export default function MapView() {
         </Map>
         <MapHandle onMap={setMapInstance} onCenter={setMapCenter} />
         {tab !== "NETWORK" && <MapControls />}
-      </APIProvider>
+      </MapProvider>
 
       {/* ── Floating left panel (Services / Accidents) ─────────────────────── */}
       {tab !== "NETWORK" && (

@@ -1,5 +1,10 @@
 # Google Maps Setup — Transport Sahayak
 
+> **HISTORICAL (pre-2026-12).** Google Maps / Routes / Places are no longer used. The map is
+> MapLibre + self-hosted OpenStreetMap tiles, routing is OSRM and geocoding is self-hosted Nominatim —
+> see [`SELF_HOSTED_DEPLOYMENT.md`](./SELF_HOSTED_DEPLOYMENT.md) §8. No Google key is needed.
+
+
 ## Required APIs
 
 Enable all four in [Google Cloud Console → APIs & Services → Library](https://console.cloud.google.com/apis/library):

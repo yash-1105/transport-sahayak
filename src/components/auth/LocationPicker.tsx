@@ -1,19 +1,18 @@
 "use client";
 import React, { useEffect, useState } from "react";
-import { APIProvider, Map, AdvancedMarker, useMap } from "@vis.gl/react-google-maps";
+import { MapProvider, Map, AdvancedMarker, Circle, useMap } from "@/components/map/maplibre";
 import { C, RADIUS } from "@/lib/design";
 import { CORRIDOR_CENTER } from "@/lib/corridorWaypoints";
 import { reverseGeocode } from "@/lib/geocode";
 
-// Translucent coverage circle drawn around the base point (imperative
-// google.maps.Circle via useMap — there is no <Circle> in @vis.gl, same
-// pattern as AccidentDensityLayer). Shows the volunteer their notification zone.
+// Translucent coverage circle drawn around the base point (imperative Circle
+// via useMap — same pattern as AccidentDensityLayer). Shows the volunteer their notification zone.
 function CoverageCircle({ center, radiusKm }: { center: { lat: number; lng: number }; radiusKm: number }) {
   const map = useMap();
   const { lat, lng } = center;
   useEffect(() => {
     if (!map) return;
-    const circle = new google.maps.Circle({
+    const circle = new Circle({
       map,
       center: { lat, lng },
       radius: radiusKm * 1000,
@@ -30,8 +29,8 @@ function CoverageCircle({ center, radiusKm }: { center: { lat: number; lng: numb
 }
 
 // Compact embedded map picker used by the Suraksha Mitra form to set a base
-// location by tapping / dragging a pin. Reuses the same @vis.gl map stack and
-// DEMO_MAP_ID as the main map. Rendered ABOVE the Sheet (z > 2100). On confirm
+// location by tapping / dragging a pin. Reuses the same self-hosted MapLibre
+// map stack as the main map. Rendered ABOVE the Sheet (z > 2100). On confirm
 // it reverse-geocodes a human label, mirroring the incident location capture.
 // Draws the coverage-radius circle so the volunteer sees their zone.
 export default function LocationPicker({
@@ -49,7 +48,6 @@ export default function LocationPicker({
   onCancel: () => void;
   onConfirm: (point: { lat: number; lng: number }, label: string) => void;
 }) {
-  const browserKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY ?? "";
   const [point, setPoint] = useState<{ lat: number; lng: number }>(initial ?? CORRIDOR_CENTER);
   const [busy, setBusy] = useState(false);
   const hasCoverage = radiusKm != null && radiusKm > 0;
@@ -97,7 +95,7 @@ export default function LocationPicker({
         </div>
 
         <div style={{ position: "relative", height: "min(48vh, 380px)", margin: "10px 18px 0", borderRadius: RADIUS.input, overflow: "hidden", border: `1px solid ${C.border}` }}>
-          <APIProvider apiKey={browserKey}>
+          <MapProvider>
             <Map
               mapId="DEMO_MAP_ID"
               defaultCenter={point}
@@ -121,7 +119,7 @@ export default function LocationPicker({
                 <PickerPin />
               </AdvancedMarker>
             </Map>
-          </APIProvider>
+          </MapProvider>
         </div>
 
         <div style={{ padding: "8px 18px 4px", fontSize: 11.5, color: C.muted }}>

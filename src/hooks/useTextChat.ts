@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GeoPoint } from "@/lib/types";
 import { reverseGeocode } from "@/lib/geocode";
+import { ticketedWsUrl } from "@/lib/wsTicket";
 import type {
   DispatchBriefingServices,
   DispatcherSubmitPayload,
@@ -34,7 +35,7 @@ export type ChatStatus =
   | "submitted"    // report submitted; matching + closing briefing in progress
   | "complete"     // closing briefing delivered, chat ended
   | "error"
-  | "offline";     // chat backend not configured (NEXT_PUBLIC_*_WS_URL unset)
+  | "offline";     // chat backend not configured on this deployment
 
 export interface ChatMessage {
   role: "user" | "assistant";
@@ -104,16 +105,10 @@ interface ServerEvent {
   location?: { lat: number; lng: number; label?: string } | null;
 }
 
-function getChatWsUrl(): string | null {
-  // Same backend host as the voice dispatcher — an explicit override wins, else
-  // derive /ws/chat from the dispatcher URL (/ws/dispatcher). No locale param:
-  // the chat is English-only.
-  const explicit = process.env.NEXT_PUBLIC_CHAT_WS_URL;
-  if (explicit) return explicit;
-  const base = process.env.NEXT_PUBLIC_DISPATCHER_WS_URL;
-  if (!base) return null;
-  const noQuery = base.split("?")[0];
-  return noQuery.replace(/\/ws\/dispatcher$/, "/ws/chat");
+// Same-origin /ws/chat with a fresh single-use ticket (src/lib/wsTicket.ts).
+// No locale param: the chat is English-only.
+function getChatWsUrl() {
+  return ticketedWsUrl("/ws/chat", "chat");
 }
 
 function chatSupported(): boolean {
@@ -272,19 +267,27 @@ export function useTextChat(callbacks: UseTextChatCallbacks): UseTextChat {
 
   const start = useCallback(() => {
     if (!supported || startedRef.current) return;
-    const url = getChatWsUrl();
-    if (!url) {
-      setStatus("offline");
-      return;
-    }
     startedRef.current = true;
     endedRef.current = false;
     setError(null);
     setMessages([]);
     setStatus("connecting");
+    void (async () => {
+    const ticketed = await getChatWsUrl();
+    if (!startedRef.current || endedRef.current) return;
+    if ("error" in ticketed) {
+      startedRef.current = false;
+      if (ticketed.error === "not-configured") {
+        setStatus("offline");
+      } else {
+        setStatus("error");
+        setError("Could not connect to the chat dispatcher.");
+      }
+      return;
+    }
     let ws: WebSocket;
     try {
-      ws = new WebSocket(url);
+      ws = new WebSocket(ticketed.url);
     } catch {
       setStatus("error");
       setError("Could not connect to the chat dispatcher.");
@@ -309,6 +312,7 @@ export function useTextChat(callbacks: UseTextChatCallbacks): UseTextChat {
         setStatus((s) => (s === "complete" ? s : s === "error" ? s : "error"));
       }
     };
+    })();
   }, [supported, handleServerEvent]);
 
   const stop = useCallback(() => {

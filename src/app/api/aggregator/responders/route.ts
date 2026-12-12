@@ -1,6 +1,6 @@
 // GET: the POC's single source of responder/service data — served from the
 // Aggregator DPG. Curated hospitals/police, synthetic ambulance/fire/towing
-// posts, and Google-Places-synced POIs all come back mapped to the exact
+// posts, and OpenStreetMap-ingested POIs all come back mapped to the exact
 // TypeScript shapes the app already renders, so components are agnostic to
 // the storage change.
 //
@@ -12,8 +12,8 @@
 // Degradation: if the Aggregator is unreachable, the last successful
 // payload (module cache) is served with source:"aggregator_cached"; with no
 // cache yet, empty lists + source:"unavailable" — the map renders empty
-// layers and incident reporting is unaffected. A stale Google sync
-// (>24 h old or never run) triggers a background re-sync, fire-and-forget.
+// layers and incident reporting is unaffected. POI ingestion is an explicit
+// ops step (OSM extract → POST /api/aggregator/sync), never triggered here.
 
 import { NextRequest, NextResponse } from "next/server";
 import {
@@ -31,7 +31,6 @@ import {
   toTowingStation,
   type ResponderItem,
 } from "@/lib/aggregator/client";
-import { isSyncStale, runGoogleSync } from "@/lib/aggregator/googleSync";
 import type { GooglePlace, GooglePlaceType } from "@/lib/types";
 
 const CORRIDOR_MAX_KM = 15;
@@ -82,7 +81,9 @@ function buildPayload(items: ResponderItem[], forMatching: boolean): RespondersP
     const type = itemFacilityType(it);
     const origin = itemDataOrigin(it);
 
-    if (origin === "google_places" || origin === "unverified") {
+    // Ingested POIs (OpenStreetMap; legacy Google-synced items if any remain)
+    // render on the service layers as unverified places.
+    if (origin === "openstreetmap" || origin === "google_places" || origin === "unverified") {
       const placeType = FACILITY_TYPE_TO_PLACE_TYPE[type];
       if (!placeType) continue;
       payload.places[placeType].push(toGooglePlace(it, placeType));
@@ -128,8 +129,6 @@ export async function GET(req: NextRequest) {
 
   try {
     const items = await fetchAllResponderItems();
-    // Keep Google-sourced content fresh without blocking the response.
-    if (isSyncStale(items)) void runGoogleSync().catch(() => {});
     const payload = buildPayload(items, forMatching);
     if (!forMatching) lastGood = { payload, at: Date.now() };
     return NextResponse.json(payload);

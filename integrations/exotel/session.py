@@ -2,7 +2,7 @@
 
 `ExotelWebSocketAdapter` is a FastAPI-WebSocket look-alike (receive / send_json /
 send_bytes / close) that `HindiDispatcherSession` talks to exactly as it talks to
-the browser socket — so run(), Sarvam, Gemini, Bulbul, dispatch, and SOP logic
+the browser socket — so run(), Saaras, Novita reasoning, Bulbul, dispatch, and SOP logic
 are reused verbatim. The adapter translates Exotel AgentStream ⇄ the browser
 protocol and services the browser round-trips (facility / complaint / dispatch)
 server-side (services.py).
@@ -26,7 +26,7 @@ from severity_engine.dispatcher_hindi import (
     _OPENING_FALLBACK_QUESTION,
 )
 from severity_engine.dispatcher_assamese import AssameseDispatcherSession
-from severity_engine.dispatcher_live import DispatcherSession
+from severity_engine.dispatcher_english import EnglishDispatcherSession
 
 from . import config, protocol, services
 from .audio_adapter import AudioAdapter
@@ -51,7 +51,7 @@ _FACILITY_FILLER_DEFAULT = "एक पल... मैं आपके लिए �
 _COMPLAINT_FILLER = "एक पल... मैं आपकी शिकायत दर्ज कर रहा हूँ।"
 
 # Assamese (as-IN) phone-lookup fillers — ⚠ machine-authored, pending native
-# review. Spoken by ElevenLabs while a slow geocode/facility lookup runs so the
+# review. Spoken by the as-IN TTS path while a slow geocode/facility lookup runs so the
 # caller hears speech, not silence (used by ExotelAssameseSession below).
 _FACILITY_FILLERS_AS = {
     "hospital": "এখন্তেক... মই আপোনাৰ আটাইতকৈ ওচৰৰ চিকিৎসালয়ৰ তথ্য উলিয়াই আছোঁ।",
@@ -71,11 +71,12 @@ _COMPLAINT_FILLER_AS = "এখন্তেক... মই আপোনাৰ অ�
 _OUT_FRAME_ALIGN = 320
 _OUT_FRAME_MAX = 32000  # 100 * 320; ~200 ms @ 8 kHz / ~100 ms @ 16 kHz, well under 100 KB
 
-# Echo-guard tuning (English/NO_INTERRUPTION only). Session "status" states in which
+# Echo-guard tuning (opt-in; NO locale enables it since the 2026-12 migration —
+# English now runs the Hindi barge-in pipeline instead of Gemini Live). Session "status" states in which
 # the agent is NOT listening -> caller media is dropped. _GATE_MARGIN_S mirrors the
 # browser mic-gate's 250 ms drain margin (keep dropping briefly after the agent's
 # audio finishes, since a phone's speaker tail can still echo). Session audio is
-# 24 kHz PCM16 (Gemini Live native-audio / TTS) -> _AUDIO_RATE_OUT bytes/sec.
+# 24 kHz PCM16 (Bulbul TTS) -> _AUDIO_RATE_OUT bytes/sec.
 _GATE_MARGIN_S = 0.25
 _AGENT_SPEAKING_STATES = frozenset({"speaking", "thinking", "briefing", "reconnecting"})
 _SESSION_AUDIO_BYTES_PER_S = 24000 * 2  # 24 kHz * 2 bytes (PCM16), before resampling to Exotel
@@ -159,7 +160,8 @@ class ExotelWebSocketAdapter:
         self._t: dict = {}
         self._t0 = time.monotonic()
         self._summary_logged = False
-        # Echo guard for the English (Gemini Live, NO_INTERRUPTION) pipeline only.
+        # Echo guard (historically for the English Gemini Live, NO_INTERRUPTION
+        # pipeline; since the 2026-12 migration no locale enables it).
         # The browser has a mic-gate (stops sending audio while the agent speaks) as
         # the 2nd echo layer; a phone has no such gate, so we replace it HERE: while
         # the agent is speaking, caller media is dropped instead of fed back into
@@ -192,9 +194,11 @@ class ExotelWebSocketAdapter:
 
     def configure_for_locale(self, locale: str) -> None:
         """Apply the locale-derived transport settings once the locale is known
-        (resolved from the query string OR start custom_parameters). English
-        (Gemini Live, NO_INTERRUPTION) needs the echo gate; Hindi keeps barge-in."""
-        self._gate_caller_audio = (locale == "en-IN")
+        (resolved from the query string OR start custom_parameters). Since the
+        2026-12 migration every locale (en/hi/as) runs the same Saaras→Novita→
+        Bulbul pipeline with barge-in, so the echo gate (built for English Gemini
+        Live's NO_INTERRUPTION mode) is off for all of them."""
+        self._gate_caller_audio = False
         self.query_params = {"locale": locale or "hi-IN"}
 
     def _agent_is_speaking(self) -> bool:
@@ -359,7 +363,7 @@ class ExotelWebSocketAdapter:
     # ── internals ────────────────────────────────────────────────────────────
     def _log_latency_summary(self) -> None:
         """One INFO line per call: transport milestones from connect to teardown.
-        Gemini/Bulbul internal turn latencies come from the pipeline's own
+        LLM/Bulbul internal turn latencies come from the pipeline's own
         `[latency]` logs — this is the end-to-end transport view."""
         if self._summary_logged:
             return
@@ -466,6 +470,12 @@ class ExotelHindiSession(_SpokenLocationMixin, HindiDispatcherSession):
     location backstop in _reason and the facility/complaint tools' location gate.
     All reasoning / dispatch / SOP / latency logic is inherited unchanged."""
 
+    # Language-specific phone content (ExotelEnglishSession overrides these).
+    _phone_prompt = staticmethod(_phone_location_prompt)
+    _X_FACILITY_FILLERS = _FACILITY_FILLERS
+    _X_FACILITY_FILLER_DEFAULT = _FACILITY_FILLER_DEFAULT
+    _X_COMPLAINT_FILLER = _COMPLAINT_FILLER
+
     def __init__(self, adapter: ExotelWebSocketAdapter):
         super().__init__(adapter)
         self._init_spoken_location()  # compose the geocode-from-speech provider (mixin)
@@ -473,13 +483,13 @@ class ExotelHindiSession(_SpokenLocationMixin, HindiDispatcherSession):
         # so the model accepts an APPROXIMATE spoken location and never asks the
         # caller to use a (non-existent) map-pin button. Scoped to THIS session's
         # configs only — the shared prompt and the browser path are untouched.
-        phone_prompt = _phone_location_prompt(self._gen_config.system_instruction)
+        phone_prompt = self._phone_prompt(self._gen_config.system_instruction)
         self._gen_config = self._gen_config.model_copy(update={"system_instruction": phone_prompt})
         self._briefing_config = self._briefing_config.model_copy(update={"system_instruction": phone_prompt})
 
-    async def _reason(self, gemini_client, user_text, config=None):
-        """Skip the Gemini call on the OPENING turn only. On a phone the worst
-        first impression is the multi-second wait (Vertex latency / 429 rate-limits)
+    async def _reason(self, user_text, config=None):
+        """Skip the LLM call on the OPENING turn only. On a phone the worst
+        first impression is the multi-second wait (LLM latency / 429 rate-limits)
         before the welcome line even starts. The opening is a fixed greeting + a
         generic open question anyway, so returning None here makes _agent_turn speak
         its deterministic fallback (greeting + _OPENING_FALLBACK_QUESTION) instantly,
@@ -499,7 +509,7 @@ class ExotelHindiSession(_SpokenLocationMixin, HindiDispatcherSession):
                 self.state.location = loc
                 await self._safe_send_json({"type": "form_update", "field": "location", "value": loc})
                 logger.info("Location backstop resolved: %s", loc.get("label", "")[:80])
-        return await super()._reason(gemini_client, user_text, config=config)
+        return await super()._reason(user_text, config=config)
 
     async def _speak_filler_during(self, filler: str, coro):
         """Speak a short holding line WHILE `coro` (a slow lookup) runs, then wait
@@ -526,7 +536,7 @@ class ExotelHindiSession(_SpokenLocationMixin, HindiDispatcherSession):
             if outcome is not None:
                 return {"ok": False, "needs_location": True,
                         "message": outcome.next_step or "Ask the caller for a specific nearby landmark, then try again."}
-        filler = _FACILITY_FILLERS.get((facility_type or "").lower(), _FACILITY_FILLER_DEFAULT)
+        filler = self._X_FACILITY_FILLERS.get((facility_type or "").lower(), self._X_FACILITY_FILLER_DEFAULT)
         return await self._speak_filler_during(
             filler, super()._tool_find_nearest_facility(facility_type=facility_type, capability=capability))
 
@@ -537,15 +547,15 @@ class ExotelHindiSession(_SpokenLocationMixin, HindiDispatcherSession):
                 return {"ok": False, "needs_location": True,
                         "message": outcome.next_step or "Ask the caller where the problem is (a nearby landmark), then try again."}
         return await self._speak_filler_during(
-            _COMPLAINT_FILLER, super()._tool_lodge_complaint(description=description, complaint_type=complaint_type))
+            self._X_COMPLAINT_FILLER, super()._tool_lodge_complaint(description=description, complaint_type=complaint_type))
 
 
 class ExotelAssameseSession(_SpokenLocationMixin, AssameseDispatcherSession):
     """AssameseDispatcherSession over an Exotel call — the exact phone adaptations
     ExotelHindiSession uses (spoken location, phone-call location prompt,
-    opening-turn Gemini skip, location backstop, and facility/complaint lookup
+    opening-turn LLM skip, location backstop, and facility/complaint lookup
     fillers), duplicated here with Assamese content so ExotelHindiSession stays
-    untouched. All reasoning / dispatch / SOP / TTS (ElevenLabs) logic is inherited
+    untouched. All reasoning / dispatch / SOP / TTS (Bulbul as-IN) logic is inherited
     from AssameseDispatcherSession."""
 
     def __init__(self, adapter: ExotelWebSocketAdapter):
@@ -557,9 +567,9 @@ class ExotelAssameseSession(_SpokenLocationMixin, AssameseDispatcherSession):
         self._gen_config = self._gen_config.model_copy(update={"system_instruction": phone_prompt})
         self._briefing_config = self._briefing_config.model_copy(update={"system_instruction": phone_prompt})
 
-    async def _reason(self, gemini_client, user_text, config=None):
+    async def _reason(self, user_text, config=None):
         """Same as ExotelHindiSession._reason: skip the model on the OPENING turn
-        (instant fixed greeting + fallback question, no Vertex round-trip), and
+        (instant fixed greeting + fallback question, no LLM round-trip), and
         resolve location opportunistically from the caller's own words before
         reasoning while it is still unknown."""
         if self._opening_line_pending:
@@ -570,12 +580,12 @@ class ExotelAssameseSession(_SpokenLocationMixin, AssameseDispatcherSession):
                 self.state.location = loc
                 await self._safe_send_json({"type": "form_update", "field": "location", "value": loc})
                 logger.info("Location backstop resolved (as-IN): %s", loc.get("label", "")[:80])
-        return await super()._reason(gemini_client, user_text, config=config)
+        return await super()._reason(user_text, config=config)
 
     async def _speak_filler_during(self, filler: str, coro):
         """Speak a short holding line WHILE `coro` (a slow lookup) runs, then wait
         for both. as-IN disables the thinking-gap filler, so this lookup filler
-        always plays (through ElevenLabs via the inherited _speak_or_fallback)."""
+        always plays (through the inherited _speak_or_fallback)."""
         if getattr(self, "_ack_filler_active", False):
             return await coro
         filler_task = asyncio.create_task(self._speak_or_fallback(filler, allow_bargein=False))
@@ -607,11 +617,11 @@ class ExotelAssameseSession(_SpokenLocationMixin, AssameseDispatcherSession):
             _COMPLAINT_FILLER_AS, super()._tool_lodge_complaint(description=description, complaint_type=complaint_type))
 
 
-# The English (Gemini Live) system prompt tells the caller to use the browser's
-# MAP-PIN BUTTON for location — there is no such button on a phone. For the Exotel
-# (phone) path only, rewrite that instruction: accept the caller's APPROXIMATE
-# spoken location and move on; never ask them to pin, tap, text, or open an app.
-# Mirrors _phone_location_prompt (Hindi) but for the English prompt wording.
+# The English system prompt (dispatcher_english.py) tells the caller to use the
+# browser's MAP-PIN BUTTON for location — there is no such button on a phone. For
+# the Exotel (phone) path only, rewrite that instruction: accept the caller's
+# APPROXIMATE spoken location and move on; never ask them to pin, tap, text, or
+# open an app. Mirrors _phone_location_prompt (Hindi) for the English wording.
 _EXOTEL_LOCATION_ADDENDUM_EN = (
     "\n\nPHONE-CALL LOCATION RULE (this overrides any 'map-pin' / 'mark your location' "
     "instruction above): this is a real phone call — there is no app, screen, button, map, "
@@ -624,51 +634,60 @@ _EXOTEL_LOCATION_ADDENDUM_EN = (
 
 
 def _phone_location_prompt_en(base: str) -> str:
-    """Rewrite the English prompt's browser map-pin location instruction for a phone
+    """Rewrite the English prompt's browser map-pin location instructions for a phone
     call (approximate spoken location, never pin/text). Returns base + the override
     addendum even if the exact wording drifts — the addendum still steers the model."""
     if not isinstance(base, str):
         return base
     p = base.replace(
-        "If no location was detected, tell the caller to use the map-pin button to mark their "
-        "location instead -- do not try to guess a location from a spoken description.",
-        "If no location was detected, ask the caller once for a nearby landmark, area, town, or "
-        "highway number and use that approximate location.",
+        "If the tool says the location is unknown, first ask the caller to send their location "
+        "with the map-pin button, then call it again.",
+        "If the tool says the location is unknown, ask the caller for a nearby area or landmark, "
+        "use that approximate place, then call it again.",
+    ).replace(
+        "otherwise ask the caller to send their location with the map-pin button -- never guess "
+        "a location from a spoken description.",
+        "otherwise ask the caller once for a nearby landmark, area, town, or highway number and "
+        "use that approximate location.",
     ).replace("map-pin button", "nearby landmark")  # safety net if the base wording drifts
     return p + _EXOTEL_LOCATION_ADDENDUM_EN
 
 
-class ExotelEnglishSession(_SpokenLocationMixin, DispatcherSession):
-    """DispatcherSession (English, Gemini Live) over an Exotel call — the exact same
-    transport the Hindi Exotel path uses. Overrides ONLY location acquisition (a
-    phone has no GPS) via _SpokenLocationMixin, and rewrites the phone-call location
-    prompt in _build_config. All Gemini Live / tool / closing-briefing / lifecycle
-    logic (dispatcher_live.py) is inherited BYTE-FOR-BYTE — the echo/NO_INTERRUPTION
-    guard lives in the transport (ExotelWebSocketAdapter.gate_caller_audio), not here."""
+# English phone-lookup fillers (spoken by Bulbul en-IN while a slow lookup runs).
+_FACILITY_FILLERS_EN = {
+    "hospital": "One moment... I'm looking up the nearest hospital for you.",
+    "mechanic": "One moment... I'm finding a mechanic near you.",
+    "fuel": "One moment... I'm checking for a petrol pump near you.",
+    "police": "One moment... I'm checking for the police station near you.",
+    "tow": "One moment... I'm checking for a towing and recovery service near you.",
+    "ambulance": "One moment... I'm checking for the ambulance service near you.",
+}
+_FACILITY_FILLER_DEFAULT_EN = "One moment... I'm getting that information for you."
+_COMPLAINT_FILLER_EN = "One moment... I'm registering your complaint."
+
+
+class ExotelEnglishSession(ExotelHindiSession, EnglishDispatcherSession):
+    """EnglishDispatcherSession over an Exotel call. Since the 2026-12 migration
+    English runs the SAME Saaras→Novita→Bulbul pipeline as Hindi (Gemini Live was
+    removed), so this reuses ExotelHindiSession's phone adaptations wholesale —
+    spoken-landmark location, opening-turn LLM skip, location backstop, lookup
+    fillers — with English content via the class attributes below. MRO:
+    ExotelEnglishSession → ExotelHindiSession → _SpokenLocationMixin →
+    EnglishDispatcherSession → HindiDispatcherSession, so every `_L_*` language
+    pack attribute resolves to English."""
+
+    _phone_prompt = staticmethod(_phone_location_prompt_en)
+    _X_FACILITY_FILLERS = _FACILITY_FILLERS_EN
+    _X_FACILITY_FILLER_DEFAULT = _FACILITY_FILLER_DEFAULT_EN
+    _X_COMPLAINT_FILLER = _COMPLAINT_FILLER_EN
 
     def __init__(self, adapter: ExotelWebSocketAdapter, locale: str = "en-IN"):
-        super().__init__(adapter, locale)
-        self._init_spoken_location()  # geocode-from-speech provider (mixin)
-
-    def _build_config(self):
-        # Rewrite the Gemini Live system instruction for the phone path (spoken
-        # location, no map-pin), scoped to THIS session's config only — the browser
-        # path and dispatcher_live.py's own prompt are untouched.
-        from google.genai import types  # already a transitive dep (dispatcher_live)
-        cfg = super()._build_config()
-        si = getattr(cfg, "system_instruction", None)
-        parts = getattr(si, "parts", None) if si is not None else None
-        text = parts[0].text if parts else None
-        if not text:
-            return cfg
-        new_si = types.Content(parts=[types.Part(text=_phone_location_prompt_en(text))])
-        return cfg.model_copy(update={"system_instruction": new_si})
+        super().__init__(adapter)
 
 
 def make_exotel_session(locale: str, adapter: ExotelWebSocketAdapter):
     """SINGLE Exotel locale->pipeline router (mirrors app.py /ws/dispatcher's rule
-    with the Exotel subclasses): en-IN -> English/Gemini Live, as-IN ->
-    Assamese/Saaras+ElevenLabs, hi-IN (and, per spec, any missing/unrecognized
+    with the Exotel subclasses): en-IN -> English, as-IN -> Assamese, hi-IN (and, per spec, any missing/unrecognized
     value) -> Hindi/Sarvam. Unlike the browser default (en-IN), the phone line
     DEFAULTS TO HINDI and logs a warning on an unexpected locale — the IVR (press
     3 -> as-IN) always sends one, but we stay robust."""

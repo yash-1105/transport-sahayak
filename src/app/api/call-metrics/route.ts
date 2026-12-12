@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
-import { supabase } from "@/lib/supabase";
+import { requireOperator } from "@/lib/server/auth";
+import { query, queryOne } from "@/lib/server/db";
+import { isInternalRequest } from "@/lib/server/internal";
+import { rateLimit } from "@/lib/server/rateLimit";
 
 // Post-Call Analytics for the voice dispatcher. POST inserts one call's metrics
-// (from ANY caller — capture is global; RLS allows anon insert). GET returns the
-// rows + computed aggregates, optionally filtered by ?locale=; it is surfaced
-// ONLY in the operator dashboard UI (UI-gated, like the Network dashboard).
+// (from ANY caller — capture is global, rate-limited). GET returns the rows +
+// computed aggregates, optionally filtered by ?locale=; it is OPERATOR-ONLY,
+// enforced server-side (transcripts are sensitive).
 //
 // HONESTY (Hard Rules): time_to_dispatch_ms is captured client-side as
 // ready_at → the actual dispatch moment (the interim ambulance dispatch when a
@@ -95,7 +98,8 @@ function histogram(rows: MetricRow[]) {
 }
 
 export async function GET(req: Request) {
-  if (!supabase) return NextResponse.json({ error: "Supabase not configured" }, { status: 503 });
+  const u = await requireOperator(req);
+  if (u instanceof NextResponse) return u;
   const { searchParams } = new URL(req.url);
 
   // Single-incident lookup (operator ambiguity review drill-down): return the
@@ -104,25 +108,27 @@ export async function GET(req: Request) {
   // the aggregate payload below is unaffected.
   const incidentId = searchParams.get("incident_id");
   if (incidentId) {
-    const { data, error } = await supabase
-      .from("voice_call_metrics")
-      .select("*")
-      .eq("incident_id", incidentId)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    const data = await queryOne(
+      `select * from voice_call_metrics where incident_id = $1 order by created_at desc limit 1`,
+      [incidentId],
+    );
     return NextResponse.json({ call: data ?? null });
   }
 
   const locale = searchParams.get("locale"); // 'en-IN' | 'hi-IN' | null
 
-  let q = supabase.from("voice_call_metrics").select("*").order("created_at", { ascending: false });
-  if (locale) q = q.eq("locale", locale);
-  const { data, error } = await q;
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-  const rows = (data ?? []) as MetricRow[];
+  // The aggregate list omits the transcript column (fetched per call via
+  // /api/call-metrics/[id]) — same payload the UI consumed before.
+  const rows = await query<MetricRow & { [k: string]: unknown }>(
+    `select id, incident_id, locale, outcome, started_at, ready_at, dispatched_at, ended_at,
+            time_to_dispatch_ms, call_duration_ms, caller_turns, agent_turns, total_turns,
+            questions_asked, productive_turns, fields_collected, reconnects, created_at
+       from voice_call_metrics
+      where ($1::text is null or locale = $1)
+      order by created_at desc
+      limit 5000`,
+    [locale],
+  );
   const en = rows.filter((r) => r.locale === "en-IN");
   const hi = rows.filter((r) => r.locale === "hi-IN");
 
@@ -136,7 +142,10 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  if (!supabase) return NextResponse.json({ error: "Supabase not configured" }, { status: 503 });
+  if (!isInternalRequest(req)) {
+    const limited = rateLimit(req, "call-metrics", 20, 10 * 60_000);
+    if (limited) return limited;
+  }
   let body: Record<string, unknown>;
   try {
     body = await req.json();
@@ -165,7 +174,34 @@ export async function POST(req: Request) {
     transcript: body.transcript ?? null,
   };
 
-  const { data, error } = await supabase.from("voice_call_metrics").insert(insert).select("id").single();
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  return NextResponse.json(data, { status: 201 });
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null);
+  const ts = (v: unknown) => (typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v : null);
+  const json = (v: unknown) => {
+    if (v == null) return null;
+    const s = JSON.stringify(v);
+    return s.length <= 200_000 ? s : null; // bound transcript size
+  };
+  try {
+    const row = await queryOne<{ id: string }>(
+      `insert into voice_call_metrics
+         (incident_id, locale, outcome, started_at, ready_at, dispatched_at, ended_at, time_to_dispatch_ms,
+          call_duration_ms, caller_turns, agent_turns, total_turns, questions_asked, productive_turns,
+          fields_collected, reconnects, transcript)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17::jsonb)
+       returning id`,
+      [
+        insert.incident_id ? String(insert.incident_id).slice(0, 100) : null,
+        insert.locale ? String(insert.locale).slice(0, 10) : null,
+        insert.outcome ? String(insert.outcome).slice(0, 20) : null,
+        ts(insert.started_at), ts(insert.ready_at), ts(insert.dispatched_at), ts(insert.ended_at),
+        num(insert.time_to_dispatch_ms), num(insert.call_duration_ms), num(insert.caller_turns),
+        num(insert.agent_turns), num(insert.total_turns), num(insert.questions_asked),
+        num(insert.productive_turns), json(insert.fields_collected), num(insert.reconnects) ?? 0,
+        json(insert.transcript),
+      ],
+    );
+    return NextResponse.json(row, { status: 201 });
+  } catch (e) {
+    return NextResponse.json({ error: (e as Error).message }, { status: 500 });
+  }
 }

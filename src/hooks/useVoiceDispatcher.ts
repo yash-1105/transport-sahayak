@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GeoPoint } from "@/lib/types";
 import { reverseGeocode } from "@/lib/geocode";
+import { ticketedWsUrl } from "@/lib/wsTicket";
 import type { VoiceLocale } from "@/hooks/useVoiceInput";
 
-// Conversational voice dispatcher (Gemini Live via Vertex AI) — a separate,
+// Conversational voice dispatcher (Sarvam Saaras STT → Novita reasoning →
+// Sarvam Bulbul TTS for en-IN / hi-IN / as-IN; formerly Gemini Live) — a separate,
 // new integration from useVoiceInput.ts (Chirp speech-to-text), which this
 // hook does not touch, import from, or share state with. Audio capture
 // reuses the same AudioWorklet-based PCM16/16kHz mic pipeline (copy, not a
@@ -181,15 +183,12 @@ const ERROR_MSGS: Record<string, string> = {
 const WORKLET_URL = "/audio/pcm16-worklet.js";
 const WORKLET_NAME = "pcm16-processor";
 const TARGET_SAMPLE_RATE = 16000;
-const PLAYBACK_SAMPLE_RATE = 24000; // Gemini Live's fixed output rate, confirmed via live testing; Bulbul v3 (Hindi) is configured server-side to the same rate
-// Gemini Live's native-audio model has no API-level speaking-rate control, so
-// this is enforced client-side. A mild slowdown for clarity — low enough that
-// the pitch-lowering side effect of simple rate-based playback stays natural.
-// Hindi (Sarvam Bulbul TTS) already speaks at a natural operator pace and has
-// a server-side pace control, so it plays at 1.0 — the slowdown is a
-// Gemini-Live-specific compensation, not a general preference.
-const PLAYBACK_RATE = 0.88;
-const PLAYBACK_RATE_HINDI = 1.0;
+const PLAYBACK_SAMPLE_RATE = 24000; // Sarvam Bulbul v3 output rate (all locales), configured server-side
+// Every locale (en-IN / hi-IN / as-IN) now speaks through Sarvam Bulbul v3,
+// which has a server-side pace control, so playback is always native-rate.
+// (The former 0.88 slowdown was a Gemini-Live-only compensation; Gemini Live
+// was removed in the 2026-12 self-hosted migration.)
+const PLAYBACK_RATE = 1.0;
 // Never schedule a chunk in the past: if decoding/JS jank has already pushed us
 // past the end of the queued audio, start slightly ahead of `currentTime` instead
 // of at a timestamp Web Audio would clamp, which is what turns an underrun into a
@@ -227,11 +226,9 @@ const END_SIGNAL = JSON.stringify({ type: "end" });
 const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
 
-function getDispatcherWsUrl(locale: VoiceLocale): string | null {
-  const base = process.env.NEXT_PUBLIC_DISPATCHER_WS_URL;
-  if (!base) return null;
-  const separator = base.includes("?") ? "&" : "?";
-  return `${base}${separator}locale=${encodeURIComponent(locale)}`;
+// Same-origin /ws/dispatcher with a fresh single-use ticket (src/lib/wsTicket.ts).
+function getDispatcherWsUrl(locale: VoiceLocale) {
+  return ticketedWsUrl("/ws/dispatcher", "dispatcher", { locale });
 }
 
 function isSupported(): boolean {
@@ -504,13 +501,8 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
     const buffer = ctx.createBuffer(1, float32.length, PLAYBACK_SAMPLE_RATE);
     buffer.copyToChannel(float32, 0);
 
-    // hi-IN (Bulbul) and as-IN (ElevenLabs eleven_v3) both stream native-rate
-    // 24 kHz PCM, so they play at 1.0; the 0.88 slowdown is a Gemini-Live-only
-    // (en-IN) compensation.
-    const playbackRate =
-      localeRef.current === "hi-IN" || localeRef.current === "as-IN"
-        ? PLAYBACK_RATE_HINDI
-        : PLAYBACK_RATE;
+    // Bulbul streams native-rate 24 kHz PCM for every locale.
+    const playbackRate = PLAYBACK_RATE;
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.playbackRate.value = playbackRate;
@@ -941,20 +933,17 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
           // Read wsRef.current fresh each call (not a captured `ws` param) so
           // this same worklet keeps working after a reconnect swaps in a new
           // socket, instead of silently sending into a closed one forever.
-          // English (Gemini Live) only transmits while "listening" -- without
-          // headphones the mic picks up its own voice, which the server was
-          // misreading as the caller interrupting and repeating sentences
-          // (see dispatcher_live.py's NO_INTERRUPTION config). Hindi (Sarvam)
-          // and Assamese (Saaras STT) deliberately ALSO transmit while
-          // "speaking": the backend needs live mic audio during agent playback
-          // to detect a genuine caller barge-in and cut its own reply short (see
-          // dispatcher_hindi.py's _speak_or_fallback, inherited by
-          // dispatcher_assamese.py) -- this branch is unreachable for en-IN.
+          // Every locale (English now included — it runs the same Saaras →
+          // Novita → Bulbul pipeline as Hindi since the 2026-12 migration)
+          // deliberately ALSO transmits while "speaking": the backend needs
+          // live mic audio during agent playback to detect a genuine caller
+          // barge-in and cut its own reply short (dispatcher_hindi.py's
+          // _speak_or_fallback, inherited by the English and Assamese
+          // sessions). Echo protection is the backend's barge-in arming delay
+          // + minimum-frames threshold (SARVAM_STT_INTERRUPT_MIN_FRAMES).
           const ws = wsRef.current;
           const micOpen =
-            statusRef.current === "listening" ||
-            ((localeRef.current === "hi-IN" || localeRef.current === "as-IN") &&
-              statusRef.current === "speaking");
+            statusRef.current === "listening" || statusRef.current === "speaking";
           if (ws?.readyState === WebSocket.OPEN && micOpen) {
             ws.send(e.data);
           }
@@ -975,16 +964,25 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
   const connect = useCallback(
     (locale: VoiceLocale, sessionId: number, isReconnect: boolean) => {
       const isStale = () => sessionId !== sessionIdRef.current;
-      const wsUrl = getDispatcherWsUrl(locale);
-      if (!wsUrl) {
-        setError(ERROR_MSGS["not-configured"]);
+      setStatus(isReconnect ? "reconnecting" : "connecting");
+      if (isReconnect && metricsRef.current) metricsRef.current.reconnects += 1;
+      void (async () => {
+      const ticketed = await getDispatcherWsUrl(locale);
+      if (isStale() || intentionalStopRef.current) return;
+      if ("error" in ticketed) {
+        if (ticketed.error === "network" && isReconnect && reconnectAttemptRef.current < MAX_RECONNECT_ATTEMPTS) {
+          const delay = RECONNECT_DELAYS_MS[reconnectAttemptRef.current] ?? 4000;
+          reconnectAttemptRef.current += 1;
+          setTimeout(() => {
+            if (!isStale() && !intentionalStopRef.current) connect(localeRef.current, sessionId, true);
+          }, delay);
+          return;
+        }
+        setError(ERROR_MSGS[ticketed.error === "not-configured" ? "not-configured" : "network"]);
         setStatus("error");
         return;
       }
-
-      setStatus(isReconnect ? "reconnecting" : "connecting");
-      if (isReconnect && metricsRef.current) metricsRef.current.reconnects += 1;
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(ticketed.url);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
@@ -1074,6 +1072,7 @@ export function useVoiceDispatcher(callbacks: UseVoiceDispatcherCallbacks): UseV
         if (isReconnect) return; // mic capture is already running from the original start()
         void startCapture(sessionId, isStale);
       };
+      })();
     },
     [playChunk, handleServerEvent, startCapture, stop]
   );

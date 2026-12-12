@@ -2,7 +2,7 @@
 import React, { useState } from "react";
 import { C } from "@/lib/design";
 import { Sheet, Field, TextInput, PrimaryButton, ErrorBanner } from "@/components/auth/ui";
-import { useAuthStore, isAdminEmail } from "@/store/authStore";
+import { useAuthStore, isAdminUser } from "@/store/authStore";
 import LanguageSwitcher from "@/components/LanguageSwitcher";
 
 // Administrator sign-in — the super-role above operator. Reached only via the
@@ -25,22 +25,18 @@ export default function AdminSignIn({ onClose }: { onClose: () => void }) {
       setErr("Enter the administrator email and password.");
       return;
     }
-    // Admin door only admits allowlisted admin emails — checked BEFORE sign-in so
-    // a non-admin's credentials never create a session here.
-    if (!isAdminEmail(em)) {
-      setErr("This account is not authorised for administrator access.");
-      return;
-    }
+    // Admin door only admits the admin ROLE — checked server-side BEFORE a
+    // session is created, so a non-admin's credentials never create one here.
     setBusy(true);
-    const res = await signIn(em, password);
+    const res = await signIn(em, password, "admin");
     if (res.error) {
       setBusy(false);
       setErr(res.error);
       return;
     }
     // Defense-in-depth: sign back out if the landed session isn't an admin.
-    const signedInEmail = useAuthStore.getState().user?.email ?? null;
-    if (signedInEmail && !isAdminEmail(signedInEmail)) {
+    const landed = useAuthStore.getState().user;
+    if (landed && !isAdminUser(landed)) {
       await signOut();
       setBusy(false);
       setErr("This account is not authorised for administrator access.");

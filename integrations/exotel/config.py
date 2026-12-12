@@ -9,7 +9,7 @@ whole integration is off unless EXOTEL_ENABLED is true. When it IS enabled,
 path, non-numeric/zero sample rate, malformed APP_BASE_URL, nonsensical HTTP
 settings) raises `ExotelConfigError` so the endpoint is NOT mounted (the existing
 browser service stays up, loudly logged), while SOFT issues (localhost base URL in
-what looks like prod, missing Sarvam/Google creds the Hindi pipeline needs) are
+what looks like prod, missing Sarvam/Novita creds the voice pipelines need) are
 logged as warnings only.
 """
 from __future__ import annotations
@@ -47,12 +47,29 @@ _RAW_SAMPLE_RATE = os.environ.get("EXOTEL_SAMPLE_RATE", "8000")
 LOCALE_START_WAIT_S = float(os.environ.get("EXOTEL_LOCALE_START_WAIT_S", "3"))
 
 # ── services reuse (the app's own endpoints) ──────────────────────────────────
+# In the self-hosted stack these are the internal Docker service URLs
+# (deploy/docker-compose.yml sets APP_BASE_URL=http://web:3000 and
+# NOMINATIM_URL=http://nominatim:8080). The public Nominatim default is for
+# local development only — never point production traffic at it.
 APP_BASE_URL = os.environ.get("APP_BASE_URL", "http://localhost:3000").rstrip("/")
 NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org").rstrip("/")
-# Same server key the app uses for Places/Routes — Exotel geocodes spoken landmarks
-# via Google Places Text Search (far better than Nominatim for Indian business /
-# colloquial landmark names), falling back to Nominatim when unset.
-GOOGLE_MAPS_SERVER_KEY = os.environ.get("GOOGLE_MAPS_SERVER_KEY", "")
+# Shared secret sent as `x-internal-token` on calls to APP_BASE_URL so the web
+# app's CSRF/rate-limit layer can recognise this trusted server-side caller.
+BACKEND_INTERNAL_TOKEN = os.environ.get("BACKEND_INTERNAL_TOKEN", "")
+# Shared secret the Exotel applet's stream URL must carry as `?token=...`
+# (wss://<host>/exotel/ws?token=<EXOTEL_WS_TOKEN>&locale=...). When set, a
+# stream without the matching token is closed before any audio is processed —
+# protects the paid STT/LLM/TTS pipeline from unauthenticated use.
+EXOTEL_WS_TOKEN = os.environ.get("EXOTEL_WS_TOKEN", "").strip()
+
+
+def ws_token_ok(presented: str | None) -> bool:
+    """Constant-time check of the stream URL's token (True when no token is configured)."""
+    if not EXOTEL_WS_TOKEN:
+        return True
+    import hmac
+
+    return hmac.compare_digest((presented or "").encode(), EXOTEL_WS_TOKEN.encode())
 
 # ── HTTP resilience for every external call in services.py ────────────────────
 HTTP_TIMEOUT = float(os.environ.get("EXOTEL_HTTP_TIMEOUT", "8") or "8")   # seconds, per attempt
@@ -107,12 +124,16 @@ def check() -> tuple[list[str], list[str]]:
         warnings.append(
             f"APP_BASE_URL={APP_BASE_URL} looks local — phone-call responder/ETA/complaint "
             "lookups will hit this, not the deployed app.")
-    if not GOOGLE_MAPS_SERVER_KEY:
-        warnings.append("GOOGLE_MAPS_SERVER_KEY is not set — landmark geocoding falls back to Nominatim (weaker for business/colloquial names).")
+    if "nominatim.openstreetmap.org" in NOMINATIM_URL:
+        warnings.append("NOMINATIM_URL points at the PUBLIC OSM Nominatim — use the stack's self-hosted instance (usage policy: no heavy/production use).")
+    if not EXOTEL_WS_TOKEN:
+        warnings.append("EXOTEL_WS_TOKEN is not set — /exotel/ws accepts unauthenticated streams.")
+    if not BACKEND_INTERNAL_TOKEN:
+        warnings.append("BACKEND_INTERNAL_TOKEN is not set — complaint writes to APP_BASE_URL may be rejected by the web app's CSRF guard.")
     if not os.environ.get("SARVAM_API_KEY"):
-        warnings.append("SARVAM_API_KEY is not set — the Hindi STT/TTS pipeline Exotel drives will fail at call time.")
-    if not (os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON_BASE64") or os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
-        warnings.append("No GOOGLE_SERVICE_ACCOUNT_JSON[_BASE64] set — Gemini reasoning for Hindi calls will fail at call time (unless a local dev creds file is present).")
+        warnings.append("SARVAM_API_KEY is not set — the STT/TTS pipeline Exotel drives will fail at call time.")
+    if not os.environ.get("NOVITA_API_KEY"):
+        warnings.append("NOVITA_API_KEY is not set — LLM reasoning for phone calls will fail at call time (deterministic fallbacks only).")
     return errors, warnings
 
 
@@ -137,5 +158,6 @@ def summary() -> dict:
         "app_base_url": APP_BASE_URL,
         "http_timeout_s": HTTP_TIMEOUT,
         "http_retries": HTTP_RETRIES,
-        "google_places_geocoding": bool(GOOGLE_MAPS_SERVER_KEY),
+        "self_hosted_geocoding": "nominatim.openstreetmap.org" not in NOMINATIM_URL,
+        "stream_auth": "token" if EXOTEL_WS_TOKEN else "none",
     }
