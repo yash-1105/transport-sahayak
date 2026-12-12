@@ -52,11 +52,17 @@ const DETAILS_MASK = [
 /** Discovery categories. Emergency-responder categories only accept results
  *  whose Google type is that responder type; towing has no Google place type,
  *  so it uses Text Search plus a strict name filter. */
+// primary: match on the place's PRIMARY type (includedPrimaryTypes) — with plain
+// includedTypes, any clinic/doctor that merely lists "hospital" among its types
+// qualifies (seen live: "Nerve specialist", sports-medicine clinics ahead of
+// real hospitals). rank: hospitals by POPULARITY within the radius (a major
+// hospital 3 km away beats a doctor's listing 200 m away; the UI then sorts
+// the returned set by distance); everything else by DISTANCE.
 export const PLACE_CATEGORIES = {
-  hospital: { label: "Hospitals", types: ["hospital"], exclude: ["pharmacy", "drugstore", "dentist", "dental_clinic", "veterinary_care", "doctor", "physiotherapist", "medical_lab"] },
-  police: { label: "Police stations", types: ["police"], exclude: [] },
-  fire_station: { label: "Fire stations", types: ["fire_station"], exclude: [] },
-  pharmacy: { label: "Pharmacies", types: ["pharmacy"], exclude: [] },
+  hospital: { label: "Hospitals", types: ["hospital"], primary: true, rank: "POPULARITY", exclude: ["pharmacy", "drugstore", "dentist", "dental_clinic", "veterinary_care", "doctor", "physiotherapist", "medical_lab"] },
+  police: { label: "Police stations", types: ["police"], primary: true, exclude: [] },
+  fire_station: { label: "Fire stations", types: ["fire_station"], primary: true, exclude: [] },
+  pharmacy: { label: "Pharmacies", types: ["pharmacy"], primary: true, exclude: [] },
   mechanic: { label: "Mechanics / car repair", types: ["car_repair"], exclude: [] },
   tyre: { label: "Tyre / puncture repair", types: ["tire_shop"], exclude: [] },
   fuel: { label: "Fuel stations", types: ["gas_station"], exclude: [] },
@@ -69,6 +75,9 @@ export const isPlaceCategory = (c: unknown): c is PlaceCategory =>
 // Towing: a text query alone matches unrelated businesses, so a result is kept
 // only if its NAME says it is a towing / recovery / crane service.
 const TOWING_NAME = /\b(tow|towing|recovery|crane|hydra|breakdown)\b/i;
+// Hospitals: individual doctors' listings, clinics, labs and diagnostic centres
+// are not emergency hospitals even when Google types them "hospital".
+const NOT_A_HOSPITAL = /^(dr\b|dr\.)|\b(clinic|specialist|diagnostics?|pathology|labs?|laboratory|dental|physiotherapy|chamber|consultation)\b/i;
 
 export interface PlaceSummary {
   id: string;
@@ -130,6 +139,7 @@ export function filterCategory(cat: PlaceCategory, places: PlaceSummary[]): Plac
   return places.filter((p) => {
     if (p.businessStatus === "CLOSED_PERMANENTLY") return false;
     if (cat === "towing") return TOWING_NAME.test(p.name);
+    if (cat === "hospital" && NOT_A_HOSPITAL.test(p.name)) return false;
     return !(def.exclude as readonly string[]).includes(p.primaryType ?? "");
   });
 }
@@ -153,9 +163,9 @@ export async function nearbySearch(cat: PlaceCategory, center: LatLng, radiusM: 
       url: NEARBY_URL,
       fieldMask: LIST_MASK,
       body: {
-        includedTypes: def.types,
+        ...("primary" in def && def.primary ? { includedPrimaryTypes: def.types } : { includedTypes: def.types }),
         maxResultCount: count,
-        rankPreference: "DISTANCE",
+        rankPreference: "rank" in def ? def.rank : "DISTANCE",
         locationRestriction: { circle },
         languageCode: "en",
         regionCode: "IN",

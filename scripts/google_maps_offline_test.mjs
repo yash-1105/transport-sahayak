@@ -184,6 +184,15 @@ await test("pickAddress skips plus codes and trims ', India' + PIN", () => {
     "GS Road, Ganeshguri, Guwahati, Assam",
   );
   assert.equal(geocode.pickAddress([]), null);
+  // plus-code-prefixed locality first, road-level result later → the road wins
+  assert.equal(
+    geocode.pickAddress([
+      { formatted_address: "4QVQ+8XV, Dispur, Guwahati, Assam 781006, India", types: ["establishment"] },
+      { formatted_address: "Last Gate, GS Rd, Ganeshguri, Guwahati, Assam 781006, India", types: ["route"] },
+      { formatted_address: "Guwahati, Assam, India", types: ["locality"] },
+    ]),
+    "Last Gate, GS Rd, Ganeshguri, Guwahati, Assam",
+  );
 });
 await test("towing results require a towing/recovery/crane name; hospitals exclude pharmacies/clinics; permanently closed dropped", () => {
   const P = (name, primaryType = null, businessStatus = "OPERATIONAL") => ({ id: "x".repeat(20), name, address: null, lat: 26, lng: 91, primaryType, businessStatus, googleMapsUri: null });
@@ -192,8 +201,9 @@ await test("towing results require a towing/recovery/crane name; hospitals exclu
     ["Sharma Towing Service", "Hydra Crane Recovery"],
   );
   assert.deepEqual(
-    places.filterCategory("hospital", [P("GMCH", "hospital"), P("Apollo Pharmacy", "pharmacy"), P("Dr X Clinic", "doctor"), P("Old Hosp", "hospital", "CLOSED_PERMANENTLY")]).map((p) => p.name),
-    ["GMCH"],
+    places.filterCategory("hospital", [P("GMCH", "hospital"), P("Apollo Pharmacy", "pharmacy"), P("Dr X Clinic", "doctor"), P("Old Hosp", "hospital", "CLOSED_PERMANENTLY"),
+      P("Nerve specialist", "hospital"), P("Dr. Hazarika", "hospital"), P("City Diagnostics", "hospital"), P("Down Town Hospital", "hospital"), P("Drishti Nursing Home", "hospital")]).map((p) => p.name),
+    ["GMCH", "Down Town Hospital", "Drishti Nursing Home"],
   );
 });
 await test("place IDs are validated (no path injection into the details URL)", () => {
@@ -286,7 +296,7 @@ await test("Identical concurrent requests are coalesced into ONE Google call", a
   done();
   assert.equal(calls.length, 1);
 });
-await test("Nearby search: Pro field mask only (no phone/hours/rating), bounded radius/results, DISTANCE ranking", async () => {
+await test("Nearby search (hospital): Pro field mask only, bounded radius/results, primary-type match, POPULARITY ranking", async () => {
   expect({ match: /places:searchNearby$/, json: { places: [{ id: "ChIJN1t_tDeuEmsRUsoyG83frY4", displayName: { text: "GMCH" }, location: { latitude: 26.15, longitude: 91.77 }, primaryType: "hospital" }] } });
   const r = await places.nearbySearch("hospital", { lat: 26.14, lng: 91.73 }, 999_999, 99);
   const mask = calls[0].init.headers["X-Goog-FieldMask"];
@@ -294,9 +304,17 @@ await test("Nearby search: Pro field mask only (no phone/hours/rating), bounded 
   const body = JSON.parse(calls[0].init.body);
   assert.equal(body.locationRestriction.circle.radius, config.LIMITS.nearbyMaxRadiusM);
   assert.equal(body.maxResultCount, config.LIMITS.nearbyMaxResults);
-  assert.deepEqual(body.includedTypes, ["hospital"]);
-  assert.equal(body.rankPreference, "DISTANCE");
+  assert.deepEqual(body.includedPrimaryTypes, ["hospital"]);
+  assert.equal(body.includedTypes, undefined);
+  assert.equal(body.rankPreference, "POPULARITY");
   assert.equal(r[0].name, "GMCH");
+});
+await test("Mechanics keep includedTypes + DISTANCE ranking", async () => {
+  expect({ match: /searchNearby$/, json: { places: [] } });
+  await places.nearbySearch("mechanic", { lat: 26.14, lng: 91.73 }, 5000, 10);
+  const body = JSON.parse(calls[0].init.body);
+  assert.deepEqual(body.includedTypes, ["car_repair"]);
+  assert.equal(body.rankPreference, "DISTANCE");
 });
 await test("Towing uses Text Search (no Google place type exists) with the same Pro mask", async () => {
   expect({ match: /places:searchText$/, json: { places: [] } });

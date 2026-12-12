@@ -13,18 +13,29 @@ const ERRORS = new Set(["REQUEST_DENIED", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"
 type GeoResult = { formatted_address?: string; types?: string[] };
 
 /** Pick the most useful human-readable address: skip Plus Codes, drop the
- *  trailing ", India" and postcode noise. */
+ *  trailing ", India" and postcode noise, and prefer the most DETAILED label
+ *  among the first few (most specific) results. In India many top results are
+ *  "<plus code>, <locality>…" — stripping the code leaves just the locality
+ *  (seen live: "Dispur, Guwahati, Assam"), while a later route/neighbourhood
+ *  result names the road ("GS Rd, Ganeshguri, …"). Ties keep Google's order. */
 export function pickAddress(results: GeoResult[]): string | null {
-  for (const r of results) {
+  let best: string | null = null;
+  let bestParts = 0;
+  for (const r of results.slice(0, 6)) {
     if (!r.formatted_address || r.types?.includes("plus_code")) continue;
     const label = r.formatted_address
       .replace(/^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3},?\s*/i, "")
       .replace(/,\s*India$/i, "")
       .replace(/\s+\d{6}(?=,|$)/, "")
       .trim();
-    if (label) return label;
+    if (!label) continue;
+    const parts = label.split(",").filter((x) => x.trim()).length;
+    if (parts > bestParts) {
+      best = label;
+      bestParts = parts;
+    }
   }
-  return null;
+  return best;
 }
 
 export async function googleReverseGeocode(lat: number, lng: number): Promise<string | null> {
