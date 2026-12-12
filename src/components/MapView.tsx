@@ -8,9 +8,21 @@ import {
   InfoWindow,
   Polyline,
   Circle,
+  TrafficLayer,
   useMap,
   type MapApi,
-} from "@/components/map/maplibre";
+} from "@/components/map/mapkit";
+import { useMapProviderStore } from "@/store/mapProviderStore";
+import {
+  GoogleContactLookup,
+  GoogleDiscoverySection,
+  GooglePlaceCard,
+  GooglePlacePin,
+  PLACE_CATEGORY_UI,
+  categoryColor,
+  useGooglePlacesStore,
+  type GPlace,
+} from "@/components/map/GooglePlaces";
 import { useRoutingStore, type SimulatedVehicleKind } from "@/store/routingStore";
 import { useEventLog } from "@/store/eventLog";
 import TimelinePanel from "@/components/TimelinePanel";
@@ -50,7 +62,7 @@ import type {
   AccidentLayerType,
   GeoPoint,
 } from "@/lib/types";
-import { reverseGeocode } from "@/lib/geocode";
+import { reverseGeocodeLabels } from "@/lib/geocode";
 import ReportPanel, { type ReportMode } from "@/components/report/ReportPanel";
 import OperatorDashboard from "@/components/operator/OperatorDashboard";
 
@@ -111,7 +123,7 @@ function latestReportedIncident(
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].type === "REPORT_CREATED") {
       const r = entries[i].payload as AccidentReport;
-      return { location: r.location, label: r.locationLabel };
+      return { location: r.location, label: r.locationDisplayLabel || r.locationLabel };
     }
   }
   return null;
@@ -469,8 +481,10 @@ function GooglePlacePopup({ p, label }: { p: GooglePlace; label: string }) {
       )}
       <p className="text-gray-400 text-[10px] mt-2 flex items-center gap-1">
         <span>Data:</span>
-        <span className="font-medium text-gray-500">Google Places</span>
+        <span className="font-medium text-gray-500">Responder registry (OpenStreetMap / curated)</span>
       </p>
+      {/* Optional live enrichment from Google (explicit tap; display-only). */}
+      {!p.phone && <GoogleContactLookup name={p.name} lat={p.lat} lng={p.lng} />}
     </div>
   );
 }
@@ -733,7 +747,15 @@ export default function MapView() {
   }, [launchIntent]);
   const [isPickingPin, setIsPickingPin] = useState(false);
   const [pinnedLocation, setPinnedLocation] = useState<GeoPoint | null>(null);
+  // pinnedLabel = INDEPENDENT label (persisted / AI-safe); pinnedDisplayLabel =
+  // what the UI shows (Google's address while on the Google map).
   const [pinnedLabel, setPinnedLabel] = useState("");
+  const [pinnedDisplayLabel, setPinnedDisplayLabel] = useState("");
+  const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const mapKind = useMapProviderStore((s) => s.provider);
+  const trafficOn = useMapProviderStore((s) => s.trafficOn);
+  const googlePlaces = useGooglePlacesStore((s) => s.places);
+  const googleCategory = useGooglePlacesStore((s) => s.category);
   const [openInfo, setOpenInfo] = useState<MarkerInfo | null>(null);
   // The selected volunteer's coverage zone (drawn as a circle while their popup
   // is open); cleared when the InfoWindow closes.
@@ -769,7 +791,7 @@ export default function MapView() {
 
   // Show the user's live map-pin while picking; fall back to the committed incident.
   const incidentPinLocation: GeoPoint | null = pinnedLocation ?? activeIncident?.location ?? null;
-  const incidentPinLabel = pinnedLabel || activeIncident?.label || "";
+  const incidentPinLabel = pinnedDisplayLabel || pinnedLabel || activeIncident?.label || "";
 
   // ── Google Places (live, server-fetched) ──────────────────────────────────
   // All responder/service layers come from the Aggregator DPG — curated,
@@ -788,23 +810,29 @@ export default function MapView() {
 
   // ── Handlers ──────────────────────────────────────────────────────────────
 
-  const handleMapClick = useCallback(async (lat: number, lng: number) => {
+  // `pick` is set when the location came from a landmark search: `userText` is
+  // what the user typed (user content — may be persisted), `displayName` is
+  // the Google place name (display-only, never persisted).
+  const geocodeSeq = useRef(0);
+  const handleMapClick = useCallback(async (lat: number, lng: number, pick?: { userText: string; displayName: string }) => {
+    const seq = ++geocodeSeq.current;
     setPinnedLocation({ lat, lng });
-    setPinnedLabel(`${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+    // Coordinates are only a placeholder until the address resolves — never
+    // an invented place name.
+    setPinnedLabel(pick?.userText || `${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+    setPinnedDisplayLabel(pick?.displayName || "");
     setIsPickingPin(false);
     setReportOpen(true);
-    try {
-      const label = await reverseGeocode(lat, lng);
-      setPinnedLabel(label);
-    } catch {
-      // keep coordinate label
-    }
+    const { label, displayLabel } = await reverseGeocodeLabels(lat, lng);
+    if (seq !== geocodeSeq.current) return; // a newer pick superseded this one
+    setPinnedLabel(pick ? `${pick.userText} (near ${label})` : label);
+    setPinnedDisplayLabel(pick ? `${pick.displayName} — ${displayLabel}` : displayLabel);
   }, []);
 
   function openReport() {
     setReportInitialMode(undefined); setReportAutoStartVoice(false); setReportAutoStartChat(false); setReportVoiceLocale(null);
     setReportSession((s) => s + 1);
-    setPinnedLocation(null); setPinnedLabel(""); setReportOpen(true);
+    setPinnedLocation(null); setPinnedLabel(""); setPinnedDisplayLabel(""); setReportOpen(true);
   }
   function closeReport() {
     setReportOpen(false); setIsPickingPin(false);
@@ -816,7 +844,7 @@ export default function MapView() {
   function startSosVoice(locale: "en-IN" | "hi-IN" | "as-IN") {
     setReportInitialMode("DISPATCHER"); setReportAutoStartVoice(true); setReportAutoStartChat(false); setReportVoiceLocale(locale);
     setReportSession((s) => s + 1);
-    setPinnedLocation(null); setPinnedLabel(""); setReportOpen(true);
+    setPinnedLocation(null); setPinnedLabel(""); setPinnedDisplayLabel(""); setReportOpen(true);
   }
   // Map Chat FAB → open the English text-chat dispatcher and auto-start it. A
   // dedicated floating button (below SOS, above Report Incident) — the chat is
@@ -824,7 +852,7 @@ export default function MapView() {
   function startChat() {
     setReportInitialMode("CHAT"); setReportAutoStartVoice(false); setReportAutoStartChat(true); setReportVoiceLocale(null);
     setReportSession((s) => s + 1);
-    setPinnedLocation(null); setPinnedLabel(""); setReportOpen(true);
+    setPinnedLocation(null); setPinnedLabel(""); setPinnedDisplayLabel(""); setReportOpen(true);
   }
   function requestPin() { setIsPickingPin(true); setReportOpen(false); }
 
@@ -837,6 +865,13 @@ export default function MapView() {
 
   function openPlaceInfo(p: GooglePlace, label: string) {
     setOpenInfo({ position: { lat: p.lat, lng: p.lng }, content: <GooglePlacePopup p={p} label={label} /> });
+  }
+
+  // Google Places result selected (marker or list row): the card fetches Place
+  // Details (phone / hours) on demand for THIS facility only.
+  function openGooglePlace(p: GPlace) {
+    const cat = PLACE_CATEGORY_UI.find((c) => c.key === useGooglePlacesStore.getState().category);
+    setOpenInfo({ position: { lat: p.lat, lng: p.lng }, content: <GooglePlaceCard key={p.id} place={p} categoryLabel={cat?.en} /> });
   }
 
   // Pan + zoom the live map to a coordinate (used by floating-panel list rows).
@@ -1065,9 +1100,8 @@ export default function MapView() {
 
       {/* ── Map / dashboard area ───────────────────────────────────────────── */}
       <main className="relative flex-1 overflow-hidden">
-      <MapProvider>
+      <MapProvider primary>
         <Map
-          mapId="DEMO_MAP_ID"
           defaultCenter={CORRIDOR_CENTER}
           defaultZoom={11}
           gestureHandling="greedy"
@@ -1194,6 +1228,23 @@ export default function MapView() {
             </>
           )}
 
+          {/* ── Google real-time traffic (Google map only) ───────────────── */}
+          <TrafficLayer on={trafficOn} />
+
+          {/* ── Google Places search results (transient; Google map only) ── */}
+          {tab === "SERVICES" && mapKind === "google" && googlePlaces.map((p) => (
+            <AdvancedMarker key={`g-${p.id}`} position={{ lat: p.lat, lng: p.lng }} title={`${p.name} (Google Maps)`} zIndex={600} onClick={() => openGooglePlace(p)}>
+              <GooglePlacePin color={categoryColor(googleCategory)} />
+            </AdvancedMarker>
+          ))}
+
+          {/* ── User's own location (from the locate button) ───────────── */}
+          {userLocation && (
+            <AdvancedMarker position={userLocation} title="Your location" zIndex={700}>
+              <div style={{ width: 18, height: 18, borderRadius: "50%", background: "#1a73e8", border: "3px solid #fff", boxShadow: "0 0 0 6px rgba(26,115,232,.2), 0 1px 4px rgba(0,0,0,.3)", transform: "translateY(9px)" }} />
+            </AdvancedMarker>
+          )}
+
           {/* ── Incident location pin ────────────────────────────────────── */}
           {incidentPinLocation && (
             <AdvancedMarker
@@ -1216,7 +1267,7 @@ export default function MapView() {
           )}
 
           {/* ── Route polylines ───────────────────────────────────────────── */}
-          {mapRoutes.map((route) => {
+          {mapRoutes.filter((route) => mapKind === "google" || route.source !== "google").map((route) => {
             // Police route has dashArray set — render thinner + semi-transparent
             // to distinguish from the solid hospital route.
             const isSecondary = Boolean(route.dashArray);
@@ -1235,7 +1286,7 @@ export default function MapView() {
               highlighted route; not a real position feed (see CLAUDE.md).
               One per emergency service the engine actually recommended for
               this incident (ambulance / fire / towing), each on its own clock. ── */}
-          {simulatedVehicles.map((v) => {
+          {simulatedVehicles.filter((v) => mapKind === "google" || v.source !== "google").map((v) => {
             const startedAtMs = new Date(v.startedAt).getTime();
             const elapsedMin = (simTick - startedAtMs) / 60000;
             const fraction = v.durationMin > 0 ? elapsedMin / v.durationMin : 1;
@@ -1275,7 +1326,7 @@ export default function MapView() {
           )}
         </Map>
         <MapHandle onMap={setMapInstance} onCenter={setMapCenter} />
-        {tab !== "NETWORK" && <MapControls />}
+        {tab !== "NETWORK" && <MapControls onLocate={setUserLocation} />}
       </MapProvider>
 
       {/* ── Floating left panel (Services / Accidents) ─────────────────────── */}
@@ -1295,6 +1346,15 @@ export default function MapView() {
           onToggleAccidents={() => toggleAccident("REPORTED_ACCIDENT")}
           reports={reportCards}
           isOperator={isOperator}
+          googleSection={
+            <GoogleDiscoverySection
+              center={incidentPinLocation ?? userLocation ?? mapCenter}
+              centerLabel={incidentPinLocation ? "the incident location" : userLocation ? "your location" : "the map centre"}
+              showHindi={showHindi}
+              onSelect={(p) => { focusOn(p.lat, p.lng); openGooglePlace(p); }}
+            />
+          }
+          googleLogoClearance={mapKind === "google"}
         />
       )}
 
@@ -1342,7 +1402,8 @@ export default function MapView() {
           className="absolute z-[500] flex items-center gap-[6px]"
           style={{
             left: panelOpen ? 368 : 16,
-            bottom: "calc(14px + env(safe-area-inset-bottom))",
+            // Above the Google logo / attribution (bottom-left) on the Google map.
+            bottom: mapKind === "google" ? "calc(38px + env(safe-area-inset-bottom))" : "calc(14px + env(safe-area-inset-bottom))",
             background: "#fff",
             border: `1px solid ${C.border}`,
             borderRadius: 99,
@@ -1452,6 +1513,8 @@ export default function MapView() {
         initialVoiceLocale={reportVoiceLocale ?? undefined}
         pinnedLocation={pinnedLocation}
         pinnedLabel={pinnedLabel}
+        pinnedDisplayLabel={pinnedDisplayLabel}
+        onLandmarkPicked={(p, userText, displayName) => handleMapClick(p.lat, p.lng, { userText, displayName })}
         onRequestPin={requestPin}
         onClose={closeReport}
         onPotholeSubmitted={async (p) => {

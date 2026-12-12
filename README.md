@@ -7,16 +7,18 @@ severity, find the nearest hospital/police with road-network drive-time estimate
 notification** — plus a conversational AI call-taker that can take the whole report by voice
 (English, Hindi, Assamese), by text chat, or over a phone line (Exotel).
 
-**Fully self-hosted (2026-12):** one Docker Compose project on an office server. The only external
-services are **Novita** (LLM reasoning) and **Sarvam** (speech). No Google Cloud / Google Maps /
-Gemini / Supabase / Vercel / Railway. Deployment, operations and troubleshooting:
+**Self-hosted (2026-12):** one Docker Compose project on an office server. External services are
+**Novita** (LLM reasoning), **Sarvam** (speech) and **Google Maps Platform** — used for the map, live
+traffic, traffic-aware drive times, nearby-facility search and addresses only (restored 2026-12-12),
+with a self-hosted MapLibre / OSRM / Nominatim fallback. No Gemini / Vertex / Google speech /
+Supabase / Vercel / Railway. Deployment, operations and troubleshooting:
 **[`SELF_HOSTED_DEPLOYMENT.md`](./SELF_HOSTED_DEPLOYMENT.md)**.
 
 **Public POC URL: https://srv1702669.hstgr.cloud** — HTTPS (Let's Encrypt, auto-renewed) via the
 server's host nginx in front of the stack. It is a controlled proof-of-concept: do not use it for real
 emergencies or real citizen data (call **112** in an emergency). Deferred on purpose: Assamese speech
-output (Sarvam `as-IN` TTS is beta-gated — Assamese replies appear as on-screen text), live traffic
-(drive times are road-network estimates), and the Exotel phone line (code kept, not publicly exposed).
+output (Sarvam `as-IN` TTS is beta-gated — Assamese replies appear as on-screen text) and the Exotel
+phone line (code kept, not publicly exposed).
 
 > **Honesty over impressiveness.** This is a POC and it never fakes real-time data. There is no live
 > ambulance GPS, no invented ETAs, no "dispatched & tracked" status. Drive times are clearly labelled
@@ -29,15 +31,21 @@ output (Sarvam `as-IN` TTS is beta-gated — Assamese replies appear as on-scree
 ## What's in the app
 
 **Map & incident reporting**
-- Interactive MapLibre map of the corridor (self-hosted OpenStreetMap vector tiles) with
+- Interactive **Google map** with a **Live traffic** toggle and Map/Satellite switch (falls back
+  automatically to a self-hosted MapLibre / OpenStreetMap map if Google is off or failing), with
   responder/service layers (hospitals, police, ambulance posts, fire, towing, mechanics, pharmacies,
   fuel, Suraksha Mitra volunteers) and accident layers (blackspots, potholes, citizen-reported
   accidents, density heat layer).
 - Report an incident three ways — **SOS** (one tap + geolocation), **Text** (pin on map + describe),
   or **Voice** (speech-to-text into the description).
-- **Rule-first severity assessment** and **hospital + police matching** with **road-network drive-time
-  estimates** (self-hosted OSRM — no live traffic, and labelled as such), route polylines, and a
-  printable incident record.
+- **Rule-first severity assessment** and **hospital + police matching** with **traffic-aware
+  drive-time estimates** (Google Routes — "Estimated drive time from the facility, accounting for
+  current traffic, assuming departure now"; self-hosted OSRM road-network estimates as the labelled
+  fallback), route polylines, and a printable incident record.
+- **Search nearby** (Google Places, on explicit tap only): hospitals, police, fire stations,
+  pharmacies, mechanics, tyre shops, fuel and towing, with on-demand phone numbers (click-to-call),
+  opening hours and a Google Maps link. Landmark search for the incident location. Google content is
+  display-only — never stored, published to the DPG, spoken by the voicebot or sent to an LLM.
 - Real-time incident-classification hints, duplicate detection, and an append-only event timeline.
 
 **AI call-taker** (Python service)
@@ -83,9 +91,10 @@ output (Sarvam `as-IN` TTS is beta-gated — Assamese replies appear as on-scree
 | Concern | Choice |
 |---|---|
 | Frontend | Next.js 16 (App Router, standalone) · TypeScript · Tailwind CSS v4 |
-| Map | MapLibre GL JS + PMTiles (OpenMapTiles schema, OSM Bright style), supercluster |
-| Routing / drive times | OSRM (MLD, car profile) — road-network estimates, no live traffic |
-| Geocoding | Self-hosted Nominatim (NE-India extract) |
+| Map | Google Maps JS (`@vis.gl/react-google-maps`, Map ID, Advanced Markers, TrafficLayer); fallback MapLibre GL JS + PMTiles (OSM Bright), supercluster |
+| Routing / drive times | Google Routes API `TRAFFIC_AWARE` (matrix + routes, display); OSRM (MLD, car) — independent figures + fallback, no traffic |
+| Facility search | Google Places API (New) — on demand, display-only, capped |
+| Geocoding | Google Geocoding (display address) + self-hosted Nominatim (stored label, fallback) |
 | Responder data | Signals DPG responder registry (Aggregator) — OSM POIs ingested offline |
 | Severity | Python rule-first engine; Novita reads free text only, never overrides rules |
 | Voice (EN / HI / AS) | Sarvam Saaras v3 → Novita (`zai-org/glm-5.3-flash`) → Sarvam Bulbul v3 |

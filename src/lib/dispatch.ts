@@ -26,6 +26,9 @@ function fmtVictims(n: number | null): string {
   return n !== null ? `${n} estimated` : "Not reported";
 }
 
+// Dispatch alert text is a persisted notification record (event log, Signals
+// DPG): callers pass the INDEPENDENT (OSRM, no-traffic) figures here — never
+// Google Routes output, which may not be stored or redistributed.
 function fmtDist(km: number | null, min: number | null): string {
   if (km !== null && min !== null) {
     return (
@@ -33,7 +36,7 @@ function fmtDist(km: number | null, min: number | null): string {
       `(Est. drive time from facility — vehicle leaving now. We do not track ambulances.)`
     );
   }
-  return "Road distance unavailable — straight-line proximity used for matching.";
+  return "Road-network distance estimate unavailable for this alert.";
 }
 
 // ── Hospital alert ────────────────────────────────────────────────────────────

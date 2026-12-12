@@ -12,7 +12,8 @@ import { DispatcherSection } from "@/components/report/DispatcherSection";
 import { ChatSection, ChatLocationGate } from "@/components/report/ChatSection";
 import { useTextChat } from "@/hooks/useTextChat";
 import { useEventLog } from "@/store/eventLog";
-import { reverseGeocode } from "@/lib/geocode";
+import { reverseGeocodeLabels } from "@/lib/geocode";
+import { googleFeature } from "@/store/mapProviderStore";
 import { checkDuplicate, type DuplicateMatch } from "@/lib/dedup";
 import { publishIncident, publishAssessment } from "@/lib/signalsPublisher";
 import MatchingPanel from "@/components/report/MatchingPanel";
@@ -40,8 +41,99 @@ import { MapPinIcon, MicIcon } from "@/components/ui/icons";
 
 // ── Shared sheet-UI helpers (UI redesign) ─────────────────────────────────────
 
+// Display label + landmark-search hook for LocationField, provided by
+// ReportPanel (avoids threading two more props through every form variant).
+const LocationDisplayCtx = React.createContext<{
+  displayLabel: string;
+  onLandmarkPicked?: (p: GeoPoint, userText: string, displayName: string) => void;
+}>({ displayLabel: "" });
+
+type LandmarkHit = { id: string; name: string; address: string | null; lat: number; lng: number };
+
+// Landmark search for setting the incident location by name. Explicit submit
+// only (no per-keystroke calls). On the Google map: Google Places Text Search
+// (≤ 5 results); otherwise the self-hosted Nominatim. What the user typed is
+// kept as their landmark; Google's place name is display-only.
+function LandmarkSearch({ onPick }: { onPick: (p: GeoPoint, userText: string, displayName: string) => void }) {
+  const [q, setQ] = React.useState("");
+  const [hits, setHits] = React.useState<LandmarkHit[] | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [note, setNote] = React.useState<string | null>(null);
+  const [src, setSrc] = React.useState<"google" | "osm">("osm");
+  const run = async () => {
+    const query = q.replace(/\s+/g, " ").trim();
+    if (query.length < 2 || busy) return;
+    setBusy(true);
+    setNote(null);
+    const useGoogle = googleFeature("places");
+    try {
+      const res = useGoogle
+        ? await fetch("/api/places/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query }),
+            cache: "no-store",
+          })
+        : await fetch(`/api/geocode/search?q=${encodeURIComponent(query)}`, { cache: "no-store" });
+      const d = await res.json().catch(() => ({}));
+      const list = Array.isArray(d.places) ? (d.places as LandmarkHit[]) : [];
+      setSrc(d.source === "google" ? "google" : "osm");
+      setHits(list);
+      if (!list.length) setNote(d.source === "unavailable" ? "Search unavailable — tap the map instead." : "No matches — try a nearby landmark or tap the map.");
+    } catch {
+      setNote("Search failed — tap the map instead.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div style={{ marginTop: 6 }}>
+      <form
+        className="flex"
+        style={{ gap: 6 }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          run();
+        }}
+      >
+        <input
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          maxLength={100}
+          placeholder="…or search a landmark (e.g. Ganeshguri flyover)"
+          style={{ flex: 1, minWidth: 0, padding: "8px 11px", border: `1px solid ${C.border}`, borderRadius: RADIUS.input, fontSize: 12.5, background: "#fff", color: C.ink, outline: "none" }}
+        />
+        <button type="submit" disabled={busy || q.trim().length < 2} style={{ padding: "0 12px", border: `1px solid ${C.border}`, borderRadius: RADIUS.input, background: "#fff", fontSize: 12.5, fontWeight: 600, color: C.blue, cursor: busy ? "wait" : "pointer" }}>
+          {busy ? "…" : "Find"}
+        </button>
+      </form>
+      {note && <p style={{ fontSize: 11.5, color: C.muted, marginTop: 4 }}>{note}</p>}
+      {hits && hits.length > 0 && (
+        <div style={{ marginTop: 4, border: `1px solid ${C.border}`, borderRadius: RADIUS.input, overflow: "hidden" }}>
+          {hits.map((h) => (
+            <button
+              key={h.id}
+              onClick={() => {
+                onPick({ lat: h.lat, lng: h.lng }, q.trim(), h.name);
+                setHits(null);
+              }}
+              style={{ display: "block", width: "100%", textAlign: "left", padding: "7px 10px", background: "#fff", border: "none", borderBottom: `1px solid ${C.hairline}`, cursor: "pointer" }}
+            >
+              <span style={{ display: "block", fontSize: 12.5, fontWeight: 600, color: C.ink }}>{h.name}</span>
+              {h.address && <span style={{ display: "block", fontSize: 11, color: C.muted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{h.address}</span>}
+            </button>
+          ))}
+          <p style={{ fontSize: 10, color: C.muted, padding: "4px 10px", background: C.inset }}>
+            Results from {src === "google" ? "Google Maps" : "OpenStreetMap (self-hosted)"} — check the pin before submitting.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Location picker button. Unset → dashed saffron outline; set → solid green,
-// 600-weight green text with the coordinates. Behaviour is unchanged.
+// 600-weight green text with the address (or coordinates until it resolves).
 function LocationField({
   pinnedLocation,
   pinnedLabel,
@@ -52,7 +144,9 @@ function LocationField({
   onRequestPin: () => void;
 }) {
   const set = !!pinnedLocation;
+  const { displayLabel, onLandmarkPicked } = React.useContext(LocationDisplayCtx);
   return (
+    <>
     <button
       onClick={onRequestPin}
       style={{
@@ -72,10 +166,12 @@ function LocationField({
       <span className="flex items-center gap-2">
         <MapPinIcon size={15} style={{ flex: "none" }} />
         {set
-          ? `${pinnedLabel || `${pinnedLocation!.lat.toFixed(5)}, ${pinnedLocation!.lng.toFixed(5)}`}`
+          ? `${displayLabel || pinnedLabel || `${pinnedLocation!.lat.toFixed(5)}, ${pinnedLocation!.lng.toFixed(5)}`}`
           : "Tap here, then tap map to set location"}
       </span>
     </button>
+    {onLandmarkPicked && <LandmarkSearch onPick={onLandmarkPicked} />}
+    </>
   );
 }
 
@@ -1242,7 +1338,12 @@ function PotholeFormView({
 export interface ReportPanelProps {
   open: boolean;
   pinnedLocation: GeoPoint | null;
+  /** Independent label (persisted / AI-safe). */
   pinnedLabel: string;
+  /** Display-only label (Google address on the Google map). */
+  pinnedDisplayLabel?: string;
+  /** A landmark search result was chosen as the incident location. */
+  onLandmarkPicked?: (p: GeoPoint, userText: string, displayName: string) => void;
   onRequestPin: () => void;
   onClose: () => void;
   onPotholeSubmitted: (p: UserReportedPothole) => void;
@@ -1265,6 +1366,8 @@ export default function ReportPanel({
   open,
   pinnedLocation,
   pinnedLabel,
+  pinnedDisplayLabel = "",
+  onLandmarkPicked,
   onRequestPin,
   onClose,
   onPotholeSubmitted,
@@ -1660,14 +1763,20 @@ export default function ReportPanel({
     const t = setTimeout(() => {
       briefingSentForRef.current = incidentId;
       const services: DispatchBriefingServices = {};
+      // INDEPENDENT figures only (OSRM road network / straight line): Google
+      // Routes drive times are display-only and must not be converted to speech
+      // (Bulbul TTS) or given to the Novita model (Google Maps Platform terms).
+      // Entries logged before sources existed were always OSRM/straight-line.
       for (const e of routeEntries) {
         const p = e.payload as RouteEstimatedPayload;
         const key = p.entityType.toLowerCase() as keyof DispatchBriefingServices;
         if (!services[key]) {
+          const min = p.independentDurationMin !== undefined ? p.independentDurationMin : p.roadDurationMin;
+          const km = p.independentDistanceKm !== undefined ? p.independentDistanceKm : p.roadDistanceKm;
           services[key] = {
             name: p.entityName,
-            etaMinutes: Math.round(p.roadDurationMin),
-            distanceKm: p.roadDistanceKm,
+            etaMinutes: min != null ? Math.round(min) : null,
+            distanceKm: km ?? null,
           };
         }
       }
@@ -1677,18 +1786,24 @@ export default function ReportPanel({
       if (matched) {
         const p = matched.payload as HospitalMatchedPayload;
         const top = p.rankedHospitals[0];
+        const indep = (r: { etaSource?: string; roadDurationMin: number | null; roadDistanceKm: number | null; independentDurationMin?: number | null; independentDistanceKm?: number | null }) =>
+          r.etaSource === "google_traffic"
+            ? { min: r.independentDurationMin ?? null, km: r.independentDistanceKm ?? null }
+            : { min: r.roadDurationMin, km: r.roadDistanceKm };
         if (top && !services.hospital) {
+          const f = indep(top);
           services.hospital = {
             name: top.hospital.name,
-            etaMinutes: top.roadDurationMin != null ? Math.round(top.roadDurationMin) : null,
-            distanceKm: top.roadDistanceKm,
+            etaMinutes: f.min != null ? Math.round(f.min) : null,
+            distanceKm: f.km,
           };
         }
         if (p.nearestPolice && !services.police) {
+          const f = indep(p.nearestPolice);
           services.police = {
             name: p.nearestPolice.station.name,
-            etaMinutes: p.nearestPolice.roadDurationMin != null ? Math.round(p.nearestPolice.roadDurationMin) : null,
-            distanceKm: p.nearestPolice.roadDistanceKm,
+            etaMinutes: f.min != null ? Math.round(f.min) : null,
+            distanceKm: f.km,
           };
         }
       }
@@ -1860,16 +1975,16 @@ export default function ReportPanel({
       async (pos) => {
         const lat = pos.coords.latitude;
         const lng = pos.coords.longitude;
-        let label = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-        try {
-          label = await reverseGeocode(lat, lng);
-        } catch { /* keep coordinate label */ }
+        // Independent label is persisted; Google's address (on the Google map)
+        // is display-only. Falls back to raw coordinates — never invented.
+        const { label, displayLabel } = await reverseGeocodeLabels(lat, lng);
 
         commitIncident({
           id: makeIncidentId(),
           timestamp: new Date().toISOString(),
           location: { lat, lng },
           locationLabel: label,
+          locationDisplayLabel: displayLabel !== label ? displayLabel : undefined,
           reportMode: "SOS",
           vehiclesInvolved: null,
           estimatedCasualties: null,
@@ -1896,6 +2011,7 @@ export default function ReportPanel({
       locationLabel:
         pinnedLabel ||
         `${pinnedLocation.lat.toFixed(5)}, ${pinnedLocation.lng.toFixed(5)}`,
+      locationDisplayLabel: pinnedDisplayLabel && pinnedDisplayLabel !== pinnedLabel ? pinnedDisplayLabel : undefined,
       reportMode: mode === "VOICE" ? "VOICE" : "TEXT",
       vehiclesInvolved: vehiclesInvolved ? Number(vehiclesInvolved) : null,
       estimatedCasualties: casualties ? Number(casualties) : null,
@@ -1919,7 +2035,7 @@ export default function ReportPanel({
   if (!open) return null;
 
   return (
-    <>
+    <LocationDisplayCtx.Provider value={{ displayLabel: pinnedDisplayLabel, onLandmarkPicked }}>
       {/* Scrim */}
       <div
         className="fixed inset-0 z-[1999]"
@@ -2233,6 +2349,6 @@ export default function ReportPanel({
           )}
         </div>
       </div>
-    </>
+    </LocationDisplayCtx.Provider>
   );
 }

@@ -8,6 +8,9 @@ export interface MapRoute {
   dashArray?: string;
   coords: [number, number][]; // [lat, lng] pairs
   label: string;
+  /** "google" = Google Routes polyline: drawn ONLY on the Google map (Google
+   *  Maps content may not be shown on the self-hosted fallback map). */
+  source?: "google" | "local";
 }
 
 export type SimulatedVehicleKind = "AMBULANCE" | "FIRE" | "TOWING";
@@ -20,6 +23,8 @@ export interface SimulatedVehicle {
   id: string;
   kind: SimulatedVehicleKind;
   coords: [number, number][]; // same polyline as the drawn route
+  /** Provider of the polyline (see MapRoute.source). */
+  source?: "google" | "local";
   startedAt: string; // ISO timestamp — when the estimate was first computed
   durationMin: number; // total simulated travel time
 }

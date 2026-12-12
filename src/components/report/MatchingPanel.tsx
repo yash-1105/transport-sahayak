@@ -20,7 +20,10 @@ import type {
   EventLogEntry,
   GooglePlace,
   DispatchRecord,
+  RouteEstimateSource,
 } from "@/lib/types";
+import { routingProviderParam } from "@/store/mapProviderStore";
+import { GoogleContactLookup } from "@/components/map/GooglePlaces";
 import {
   buildCandidates,
   shortlistByDistance,
@@ -68,6 +71,18 @@ function toIST(iso: string): string {
       hour12: false,
     }).format(new Date(iso)) + " IST"
   );
+}
+
+// Short per-source caption for a drive-time figure.
+function etaCaption(src: RouteEstimateSource | undefined): string {
+  return src === "google_traffic" ? "current traffic (Google)" : "road estimate, no live traffic";
+}
+
+// Figures that may be persisted / published / spoken: OSRM only. For a Google
+// estimate use the independent OSRM figures computed alongside it (or none).
+function persistableEta(r: { etaSource?: RouteEstimateSource; roadDistanceKm: number | null; roadDurationMin: number | null; independentDistanceKm?: number | null; independentDurationMin?: number | null }): { km: number | null; min: number | null } {
+  if (r.etaSource === "google_traffic") return { km: r.independentDistanceKm ?? null, min: r.independentDurationMin ?? null };
+  return { km: r.roadDistanceKm, min: r.roadDurationMin };
 }
 
 // ── Subcomponents ─────────────────────────────────────────────────────────────
@@ -118,7 +133,7 @@ function HospitalCard({ ranked, isTop }: { ranked: RankedHospital; isTop: boolea
         {hasTraffic ? (
           <>
             <span style={{ display: "block", fontSize: 14, fontWeight: 700, color: C.blue }}>{Math.round(ranked.roadDurationMin!)} min</span>
-            <span style={{ display: "block", fontSize: 11.5, color: C.muted }}>{ranked.roadDistanceKm!.toFixed(1)} km · road estimate, no live traffic</span>
+            <span style={{ display: "block", fontSize: 11.5, color: C.muted }}>{ranked.roadDistanceKm!.toFixed(1)} km · {etaCaption(ranked.etaSource)}</span>
           </>
         ) : (
           <span style={{ fontSize: 11.5, color: C.faint, fontStyle: "italic" }}>Road routing unavailable</span>
@@ -137,7 +152,7 @@ function PoliceCard({ ps }: { ps: NearestPolice }) {
       <div style={{ fontSize: 12, color: C.muted, marginTop: 1 }}>{ps.station.district} · {ps.station.circle} circle</div>
       <div style={{ fontSize: 12.5, marginTop: 6, color: C.body }}>
         {hasTraffic ? (
-          <><b style={{ color: C.blue }}>{Math.round(ps.roadDurationMin!)} min</b> · {ps.roadDistanceKm!.toFixed(1)} km</>
+          <><b style={{ color: C.blue }}>{Math.round(ps.roadDurationMin!)} min</b> · {ps.roadDistanceKm!.toFixed(1)} km <span style={{ color: C.muted, fontSize: 11.5 }}>· {etaCaption(ps.etaSource)}</span></>
         ) : (
           <span style={{ color: C.faint, fontStyle: "italic" }}>Road routing unavailable</span>
         )}
@@ -145,6 +160,7 @@ function PoliceCard({ ps }: { ps: NearestPolice }) {
           <> · <a href={`tel:${ps.station.phone}`} style={{ color: C.blue }}>{ps.station.phone}</a></>
         )}
       </div>
+      {!ps.station.phone && <GoogleContactLookup name={ps.station.name} lat={ps.station.lat} lng={ps.station.lng} />}
     </div>
   );
 }
@@ -198,7 +214,7 @@ function EtaCountdownCard({
   subtitle: string;
   distanceKm: number;
   etaMinutes: number;
-  source: "road" | "straight_line";
+  source: RouteEstimateSource;
   computedAt: string; // ISO timestamp — when this estimate was first logged, from the event log
 }) {
   const cfg = VEHICLE_ETA_CONFIG[kind];
@@ -244,7 +260,7 @@ function EtaCountdownCard({
             <span style={{ fontWeight: 500, color: soft.sub }}> · {subtitle}</span>
           </div>
           <div style={{ fontSize: 12.5, color: soft.sub, marginTop: 2 }}>
-            ~{Math.round(etaMinutes)} min · {distanceKm.toFixed(1)} km — {source === "road" ? "road-network estimate, no live traffic" : `straight-line estimate (${cfg.speedKmph} km/h)`}
+            ~{Math.round(etaMinutes)} min · {distanceKm.toFixed(1)} km — {source === "google_traffic" ? "drive time accounting for current traffic (Google), assuming departure now" : source === "osrm" ? "road-network estimate, no live traffic" : `straight-line estimate (${cfg.speedKmph} km/h)`}
           </div>
         </div>
         <div className="text-right flex-none">
@@ -416,16 +432,20 @@ function DispatchSection({
   const h1 = ranked[0];
   const ps = nearestPS;
 
+  // Persisted / published notification text uses INDEPENDENT figures only.
+  const hEta = persistableEta(h1);
+  const pEta = persistableEta(ps);
+
   function handlePreview() {
-    setHosMsg(generateHospitalAlert(incident, assessment, h1.hospital.name, h1.roadDistanceKm, h1.roadDurationMin));
-    setPsMsg(generatePoliceAlert(incident, assessment, ps.station.name, ps.roadDistanceKm, ps.roadDurationMin));
+    setHosMsg(generateHospitalAlert(incident, assessment, h1.hospital.name, hEta.km, hEta.min));
+    setPsMsg(generatePoliceAlert(incident, assessment, ps.station.name, pEta.km, pEta.min));
     setPhase("PREVIEW");
   }
 
   function sendNow(hMsg: string, pMsg: string) {
     const now = new Date().toISOString();
-    const hospitalDispatch: DispatchRecord = { id: makeDispatchId(), reportId: incident.id, timestamp: now, dispatchedTo: "HOSPITAL", entityId: h1.hospital.id, entityName: h1.hospital.name, status: "NOTIFIED", routePlanningEstimateKm: h1.roadDistanceKm, messageText: hMsg };
-    const policeDispatch: DispatchRecord = { id: makeDispatchId(), reportId: incident.id, timestamp: now, dispatchedTo: "POLICE", entityId: ps.station.id, entityName: ps.station.name, status: "NOTIFIED", routePlanningEstimateKm: ps.roadDistanceKm, messageText: pMsg };
+    const hospitalDispatch: DispatchRecord = { id: makeDispatchId(), reportId: incident.id, timestamp: now, dispatchedTo: "HOSPITAL", entityId: h1.hospital.id, entityName: h1.hospital.name, status: "NOTIFIED", routePlanningEstimateKm: hEta.km, messageText: hMsg };
+    const policeDispatch: DispatchRecord = { id: makeDispatchId(), reportId: incident.id, timestamp: now, dispatchedTo: "POLICE", entityId: ps.station.id, entityName: ps.station.name, status: "NOTIFIED", routePlanningEstimateKm: pEta.km, messageText: pMsg };
     appendDispatch(hospitalDispatch);
     appendDispatch(policeDispatch);
     // Fire-and-forget Signals DPG mirror. Google-Places hospitals pass their
@@ -472,8 +492,8 @@ function DispatchSection({
       return;
     }
     sendNow(
-      generateHospitalAlert(incident, assessment, h1.hospital.name, h1.roadDistanceKm, h1.roadDurationMin),
-      generatePoliceAlert(incident, assessment, ps.station.name, ps.roadDistanceKm, ps.roadDurationMin),
+      generateHospitalAlert(incident, assessment, h1.hospital.name, hEta.km, hEta.min),
+      generatePoliceAlert(incident, assessment, ps.station.name, pEta.km, pEta.min),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -611,7 +631,7 @@ export default function MatchingPanel({
   interface EmergencyEta {
     distanceKm: number;
     etaMinutes: number;
-    source: "road" | "straight_line";
+    source: RouteEstimateSource;
     routeCoords: [number, number][] | null;
   }
 
@@ -634,7 +654,7 @@ export default function MatchingPanel({
     wantsTowing && towingStations.length ? findNearestTowingStation(towingStations, incident) : null
   );
   const [towingEta, setTowingEta] = useState<EmergencyEta | null>(null);
-  const [routeSource, setRouteSource] = useState<"traffic" | "straight_line" | null>(null);
+  const [routeSource, setRouteSource] = useState<"traffic" | "road" | "straight_line" | null>(null);
   const [candidateCount, setCandidateCount] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -689,11 +709,12 @@ export default function MatchingPanel({
   // cosmetic: each walks its own actual highlighted route, not a real
   // position feed. One effect per vehicle type so each ticks independently.
   useEffect(() => {
-    if (ambulanceEta?.source === "road" && ambulanceEta.routeCoords && ambulanceEtaComputedAt && nearestAmbulance) {
+    if (ambulanceEta && ambulanceEta.source !== "straight_line" && ambulanceEta.routeCoords && ambulanceEtaComputedAt && nearestAmbulance) {
       upsertSimulatedVehicle({
         id: `sim-ambulance-${nearestAmbulance.station.id}`,
         kind: "AMBULANCE",
         coords: ambulanceEta.routeCoords,
+        source: ambulanceEta.source === "google_traffic" ? "google" : "local",
         startedAt: ambulanceEtaComputedAt,
         durationMin: ambulanceEta.etaMinutes,
       });
@@ -701,11 +722,12 @@ export default function MatchingPanel({
   }, [ambulanceEta, ambulanceEtaComputedAt, nearestAmbulance, upsertSimulatedVehicle]);
 
   useEffect(() => {
-    if (fireEta?.source === "road" && fireEta.routeCoords && fireEtaComputedAt && nearestFire) {
+    if (fireEta && fireEta.source !== "straight_line" && fireEta.routeCoords && fireEtaComputedAt && nearestFire) {
       upsertSimulatedVehicle({
         id: `sim-fire-${nearestFire.station.id}`,
         kind: "FIRE",
         coords: fireEta.routeCoords,
+        source: fireEta.source === "google_traffic" ? "google" : "local",
         startedAt: fireEtaComputedAt,
         durationMin: fireEta.etaMinutes,
       });
@@ -713,11 +735,12 @@ export default function MatchingPanel({
   }, [fireEta, fireEtaComputedAt, nearestFire, upsertSimulatedVehicle]);
 
   useEffect(() => {
-    if (towingEta?.source === "road" && towingEta.routeCoords && towingEtaComputedAt && nearestTowing) {
+    if (towingEta && towingEta.source !== "straight_line" && towingEta.routeCoords && towingEtaComputedAt && nearestTowing) {
       upsertSimulatedVehicle({
         id: `sim-towing-${nearestTowing.station.id}`,
         kind: "TOWING",
         coords: towingEta.routeCoords,
+        source: towingEta.source === "google_traffic" ? "google" : "local",
         startedAt: towingEtaComputedAt,
         durationMin: towingEta.etaMinutes,
       });
@@ -752,7 +775,13 @@ export default function MatchingPanel({
       setPhase("computing_matrix");
 
       // ── Step 2: Route Matrix (one call for all shortlisted) ─────────────────
+      // Google Routes (traffic-aware) when the user is on the Google map,
+      // otherwise the self-hosted OSRM road network. The server falls back to
+      // OSRM by itself and says so via `source`.
+      const routingProvider = routingProviderParam();
       let trafficResults: TrafficResult[] = [];
+      let matrixSource: RouteEstimateSource = "osrm";
+      const independentByOrigin = new Map<number, TrafficResult>();
       let usedTraffic = false;
       try {
         const res = await fetch("/api/routes/matrix", {
@@ -761,6 +790,7 @@ export default function MatchingPanel({
           body: JSON.stringify({
             origins: shortlisted.map(({ candidate: c }) => ({ lat: c.lat, lng: c.lng })),
             destination: { lat: incident.location.lat, lng: incident.location.lng },
+            provider: routingProvider,
           }),
           cache: "no-store",
         });
@@ -769,6 +799,10 @@ export default function MatchingPanel({
           if (data.source !== "no_key" && Array.isArray(data.results) && data.results.length > 0) {
             trafficResults = data.results as TrafficResult[];
             usedTraffic = true;
+            matrixSource = data.source === "google_routes" ? "google_traffic" : "osrm";
+            for (const r of (Array.isArray(data.independent) ? data.independent : []) as TrafficResult[]) {
+              independentByOrigin.set(r.originIndex, r);
+            }
           }
         }
       } catch {
@@ -779,8 +813,18 @@ export default function MatchingPanel({
       // ── Rank candidates ────────────────────────────────────────────────────
       let newRanked: RankedHospital[];
       if (usedTraffic && trafficResults.length > 0) {
-        newRanked = rankCandidatesByTraffic(shortlisted, trafficResults, incident, assessment);
-        setRouteSource("traffic");
+        newRanked = rankCandidatesByTraffic(shortlisted, trafficResults, incident, assessment).map((r) => {
+          if (r.roadDurationMin === null) return r;
+          const idx = shortlisted.findIndex(({ candidate }) => candidate.id === r.hospital.id);
+          const ind = matrixSource === "google_traffic" ? independentByOrigin.get(idx) : undefined;
+          return {
+            ...r,
+            etaSource: matrixSource,
+            independentDistanceKm: ind ? ind.distanceMeters / 1000 : null,
+            independentDurationMin: ind ? ind.durationSec / 60 : null,
+          };
+        });
+        setRouteSource(matrixSource === "google_traffic" ? "traffic" : "road");
       } else {
         newRanked = rankCandidatesByDistance(shortlisted, incident, assessment);
         setRouteSource("straight_line");
@@ -804,16 +848,36 @@ export default function MatchingPanel({
         return;
       }
 
-      function fetchRoute(origin: { lat: number; lng: number }) {
+      type RouteResp = {
+        route: { distanceMeters: number; durationSec: number; coords: [number, number][] } | null;
+        source?: string;
+        independent?: { distanceMeters: number; durationSec: number } | null;
+      };
+      function fetchRoute(origin: { lat: number; lng: number }): Promise<RouteResp> {
         return fetch("/api/routes/single", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             origin,
             destination: { lat: incident.location.lat, lng: incident.location.lng },
+            provider: routingProvider,
           }),
           cache: "no-store",
         }).then((r) => r.json());
+      }
+      // Normalise one route response: figures, source, independent figures.
+      function routeInfo(v: RouteResp | null | undefined) {
+        if (!v?.route) return null;
+        const source: RouteEstimateSource = v.source === "google_routes" ? "google_traffic" : "osrm";
+        const ind = source === "google_traffic" ? v.independent ?? null : null;
+        return {
+          km: v.route.distanceMeters / 1000,
+          min: v.route.durationSec / 60,
+          coords: v.route.coords,
+          source,
+          indKm: ind ? ind.distanceMeters / 1000 : null,
+          indMin: ind ? ind.durationSec / 60 : null,
+        };
       }
 
       const [hosResult, psResult, ambResult, fireResult, towingResult] = await Promise.allSettled([
@@ -833,20 +897,21 @@ export default function MatchingPanel({
       if (!alive) return;
 
       const mapRoutes: ReturnType<typeof useRoutingStore.getState>["routes"] = [];
+      const routeSrc = (s: RouteEstimateSource) => (s === "google_traffic" ? "google" : "local") as "google" | "local";
 
-      if (hosResult.status === "fulfilled" && hosResult.value?.route) {
-        const r = hosResult.value.route;
-        const roadKm = r.distanceMeters / 1000;
-        const roadMin = r.durationSec / 60;
-
+      const hos = hosResult.status === "fulfilled" ? routeInfo(hosResult.value) : null;
+      if (hos) {
         setRanked((prev) => {
           const next = [...prev];
           if (next[0]) {
             next[0] = {
               ...next[0],
-              roadDistanceKm: roadKm,
-              roadDurationMin: roadMin,
-              routeCoords: r.coords,
+              roadDistanceKm: hos.km,
+              roadDurationMin: hos.min,
+              routeCoords: hos.coords,
+              etaSource: hos.source,
+              independentDistanceKm: hos.indKm,
+              independentDurationMin: hos.indMin,
             };
           }
           return next;
@@ -855,117 +920,84 @@ export default function MatchingPanel({
         mapRoutes.push({
           id: `hospital-${h1.hospital.id}`,
           color: "#2563eb",
-          coords: r.coords,
+          coords: hos.coords,
           label: h1.hospital.shortName,
+          source: routeSrc(hos.source),
         });
 
-        appendRouteEstimated(incident.id, h1.hospital.id, h1.hospital.name, "HOSPITAL", roadKm, roadMin);
+        appendRouteEstimated(incident.id, h1.hospital.id, h1.hospital.name, "HOSPITAL", hos.km, hos.min, hos.source, hos.indKm, hos.indMin);
       }
 
-      if (psResult.status === "fulfilled" && psResult.value?.route) {
-        const r = psResult.value.route;
-        const roadKm = r.distanceMeters / 1000;
-        const roadMin = r.durationSec / 60;
-
+      const pol = psResult.status === "fulfilled" ? routeInfo(psResult.value) : null;
+      if (pol) {
         setNearestPSWithRoute((prev) => ({
           ...prev,
-          roadDistanceKm: roadKm,
-          roadDurationMin: roadMin,
-          routeCoords: r.coords,
+          roadDistanceKm: pol.km,
+          roadDurationMin: pol.min,
+          routeCoords: pol.coords,
+          etaSource: pol.source,
+          independentDistanceKm: pol.indKm,
+          independentDurationMin: pol.indMin,
         }));
 
         mapRoutes.push({
           id: `police-${nearestPS.station.id}`,
           color: "#1e3a8a",
           dashArray: "6 4",
-          coords: r.coords,
+          coords: pol.coords,
           label: nearestPS.station.name,
+          source: routeSrc(pol.source),
         });
 
-        appendRouteEstimated(incident.id, nearestPS.station.id, nearestPS.station.name, "POLICE", roadKm, roadMin);
+        appendRouteEstimated(incident.id, nearestPS.station.id, nearestPS.station.name, "POLICE", pol.km, pol.min, pol.source, pol.indKm, pol.indMin);
       }
 
-      // Emergency-vehicle ETAs — always attempt Google road distance; fall
-      // back to a straight-line + fixed-speed estimate. Both paths are
-      // clearly labelled as calculated estimates, never presented as live
-      // tracking. Each is only computed when nearestX is non-null, i.e. the
-      // severity engine actually recommended that agency for this incident.
-      if (nearestAmbulance) {
-        if (ambResult.status === "fulfilled" && ambResult.value?.route) {
-          const r = ambResult.value.route;
-          const roadKm = r.distanceMeters / 1000;
-          const roadMin = r.durationSec / 60;
-
-          setAmbulanceEta({ distanceKm: roadKm, etaMinutes: roadMin, source: "road", routeCoords: r.coords });
-
+      // Emergency-vehicle ETAs — the routing provider's road route when
+      // available (Google traffic-aware or OSRM, labelled per source); else a
+      // straight-line + fixed-speed estimate. All are clearly labelled
+      // estimates, never live tracking. Each is only computed when nearestX is
+      // non-null, i.e. the severity engine recommended that agency.
+      const vehicles: {
+        kind: "AMBULANCE" | "FIRE" | "TOWING";
+        near: { station: { id: string; name: string }; straightLineKm: number } | null;
+        res: PromiseSettledResult<RouteResp | null>;
+        color: string;
+        speed: number;
+        setEta: (e: EmergencyEta) => void;
+        onRoad?: (r: NonNullable<ReturnType<typeof routeInfo>>) => void;
+      }[] = [
+        { kind: "AMBULANCE", near: nearestAmbulance, res: ambResult, color: "#16a34a", speed: AVG_AMBULANCE_SPEED_KMPH, setEta: setAmbulanceEta },
+        {
+          kind: "FIRE", near: nearestFire, res: fireResult, color: "#dc2626", speed: AVG_FIRE_TRUCK_SPEED_KMPH, setEta: setFireEta,
+          onRoad: (r) => setNearestFire((prev) => (prev ? { ...prev, roadDistanceKm: r.km, roadDurationMin: r.min, routeCoords: r.coords } : prev)),
+        },
+        {
+          kind: "TOWING", near: nearestTowing, res: towingResult, color: "#57534e", speed: AVG_TOWING_SPEED_KMPH, setEta: setTowingEta,
+          onRoad: (r) => setNearestTowing((prev) => (prev ? { ...prev, roadDistanceKm: r.km, roadDurationMin: r.min, routeCoords: r.coords } : prev)),
+        },
+      ];
+      for (const v of vehicles) {
+        if (!v.near) continue;
+        const r = v.res.status === "fulfilled" ? routeInfo(v.res.value) : null;
+        if (r) {
+          v.onRoad?.(r);
+          v.setEta({ distanceKm: r.km, etaMinutes: r.min, source: r.source, routeCoords: r.coords });
           mapRoutes.push({
-            id: `ambulance-${nearestAmbulance.station.id}`,
-            color: "#16a34a",
+            id: `${v.kind.toLowerCase()}-${v.near.station.id}`,
+            color: v.color,
             dashArray: "6 4",
             coords: r.coords,
-            label: nearestAmbulance.station.name,
+            label: v.near.station.name,
+            source: routeSrc(r.source),
           });
-
-          appendRouteEstimated(incident.id, nearestAmbulance.station.id, nearestAmbulance.station.name, "AMBULANCE", roadKm, roadMin);
+          appendRouteEstimated(incident.id, v.near.station.id, v.near.station.name, v.kind, r.km, r.min, r.source, r.indKm, r.indMin);
         } else {
-          const distanceKm = nearestAmbulance.straightLineKm;
-          const fallbackEtaMin = haversineEtaMinutes(distanceKm, AVG_AMBULANCE_SPEED_KMPH);
-          setAmbulanceEta({ distanceKm, etaMinutes: fallbackEtaMin, source: "straight_line", routeCoords: null });
+          const distanceKm = v.near.straightLineKm;
+          const fallbackEtaMin = haversineEtaMinutes(distanceKm, v.speed);
+          v.setEta({ distanceKm, etaMinutes: fallbackEtaMin, source: "straight_line", routeCoords: null });
           // Log this path too — the countdown card needs a persisted timestamp
           // regardless of which estimate source was used.
-          appendRouteEstimated(incident.id, nearestAmbulance.station.id, nearestAmbulance.station.name, "AMBULANCE", distanceKm, fallbackEtaMin);
-        }
-      }
-
-      if (nearestFire) {
-        if (fireResult.status === "fulfilled" && fireResult.value?.route) {
-          const r = fireResult.value.route;
-          const roadKm = r.distanceMeters / 1000;
-          const roadMin = r.durationSec / 60;
-
-          setNearestFire((prev) => (prev ? { ...prev, roadDistanceKm: roadKm, roadDurationMin: roadMin, routeCoords: r.coords } : prev));
-          setFireEta({ distanceKm: roadKm, etaMinutes: roadMin, source: "road", routeCoords: r.coords });
-
-          mapRoutes.push({
-            id: `fire-${nearestFire.station.id}`,
-            color: "#dc2626",
-            dashArray: "6 4",
-            coords: r.coords,
-            label: nearestFire.station.name,
-          });
-
-          appendRouteEstimated(incident.id, nearestFire.station.id, nearestFire.station.name, "FIRE", roadKm, roadMin);
-        } else {
-          const distanceKm = nearestFire.straightLineKm;
-          const fallbackEtaMin = haversineEtaMinutes(distanceKm, AVG_FIRE_TRUCK_SPEED_KMPH);
-          setFireEta({ distanceKm, etaMinutes: fallbackEtaMin, source: "straight_line", routeCoords: null });
-          appendRouteEstimated(incident.id, nearestFire.station.id, nearestFire.station.name, "FIRE", distanceKm, fallbackEtaMin);
-        }
-      }
-
-      if (nearestTowing) {
-        if (towingResult.status === "fulfilled" && towingResult.value?.route) {
-          const r = towingResult.value.route;
-          const roadKm = r.distanceMeters / 1000;
-          const roadMin = r.durationSec / 60;
-
-          setNearestTowing((prev) => (prev ? { ...prev, roadDistanceKm: roadKm, roadDurationMin: roadMin, routeCoords: r.coords } : prev));
-          setTowingEta({ distanceKm: roadKm, etaMinutes: roadMin, source: "road", routeCoords: r.coords });
-
-          mapRoutes.push({
-            id: `towing-${nearestTowing.station.id}`,
-            color: "#57534e",
-            dashArray: "6 4",
-            coords: r.coords,
-            label: nearestTowing.station.name,
-          });
-
-          appendRouteEstimated(incident.id, nearestTowing.station.id, nearestTowing.station.name, "TOWING", roadKm, roadMin);
-        } else {
-          const distanceKm = nearestTowing.straightLineKm;
-          const fallbackEtaMin = haversineEtaMinutes(distanceKm, AVG_TOWING_SPEED_KMPH);
-          setTowingEta({ distanceKm, etaMinutes: fallbackEtaMin, source: "straight_line", routeCoords: null });
-          appendRouteEstimated(incident.id, nearestTowing.station.id, nearestTowing.station.name, "TOWING", distanceKm, fallbackEtaMin);
+          appendRouteEstimated(incident.id, v.near.station.id, v.near.station.name, v.kind, distanceKm, fallbackEtaMin, "straight_line", distanceKm, fallbackEtaMin);
         }
       }
 
@@ -1000,7 +1032,7 @@ export default function MatchingPanel({
             <span style={{ ...CAPS, fontSize: 10, letterSpacing: ".08em" }}>Incident location</span>
             <SignalsSyncBadge incidentId={incident.id} />
           </div>
-          <p style={{ fontSize: 12.5, color: C.body, fontWeight: 500, marginTop: 2 }}>{incident.locationLabel}</p>
+          <p style={{ fontSize: 12.5, color: C.body, fontWeight: 500, marginTop: 2 }}>{incident.locationDisplayLabel || incident.locationLabel}</p>
         </div>
       </div>
 
@@ -1012,7 +1044,7 @@ export default function MatchingPanel({
             done={phasesDone.has("fetching_places")}
           />
           <LoadingStep
-            label="Computing road-network drive times (OSRM)…"
+            label="Computing drive times…"
             done={phasesDone.has("computing_matrix")}
           />
           <LoadingStep
@@ -1088,7 +1120,7 @@ export default function MatchingPanel({
           <div className="flex items-baseline" style={{ gap: 8, padding: "0 2px 8px" }}>
             <span style={{ ...CAPS, flex: 1 }}>Matched hospitals</span>
             <span style={{ fontSize: 11, color: C.faint }}>
-              {routeSource === "traffic" ? "drive time · trauma · specialty" : "proximity · trauma · specialty"}
+              {routeSource === "traffic" || routeSource === "road" ? "drive time · trauma · specialty" : "proximity · trauma · specialty"}
             </span>
           </div>
 
@@ -1101,13 +1133,20 @@ export default function MatchingPanel({
           {/* Source note */}
           {routeSource === "traffic" ? (
             <div style={{ fontSize: 11.5, color: C.greenSoftText, background: C.greenSoftBg, border: `1px solid ${C.greenSoftBorder}`, borderRadius: 9, padding: "8px 12px", marginTop: 8 }}>
-              ✓ Drive times from OSRM road network — estimate with no live traffic, vehicle leaving now. We do not track ambulances.
+              ✓ Estimated drive time from the facility, accounting for current traffic, assuming departure now. Source: Google Maps. Not an arrival time — we do not track ambulances.
+            </div>
+          ) : routeSource === "road" ? (
+            <div style={{ fontSize: 11.5, color: C.greenSoftText, background: C.greenSoftBg, border: `1px solid ${C.greenSoftBorder}`, borderRadius: 9, padding: "8px 12px", marginTop: 8 }}>
+              ✓ Est. drive time from each facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.
             </div>
           ) : routeSource === "straight_line" ? (
             <div style={{ fontSize: 11.5, color: C.saffronSoftText, background: C.saffronSoftBg, border: `1px solid ${C.saffronSoftBorder}`, borderRadius: 9, padding: "8px 12px", marginTop: 8 }}>
-              ⚠ Road routing unavailable — ranked by straight-line distance. Check the OSRM routing service.
+              ⚠ Road routing unavailable — ranked by straight-line distance.
             </div>
           ) : null}
+          {ranked[0] && (
+            <GoogleContactLookup name={ranked[0].hospital.name} lat={ranked[0].hospital.lat} lng={ranked[0].hospital.lng} />
+          )}
         </div>
       )}
 
@@ -1121,13 +1160,13 @@ export default function MatchingPanel({
               <div className="flex flex-col" style={{ gap: 6 }}>
                 {ranked[0] && <RouteLegend color="#2456A6" label={`Hospital — ${ranked[0].hospital.shortName}`} />}
                 <RouteLegend color="#14243E" dash label={`Police — ${nearestPS.station.name}`} />
-                {wantsAmbulance && nearestAmbulance && ambulanceEta?.source === "road" && (
+                {wantsAmbulance && nearestAmbulance && ambulanceEta && ambulanceEta.source !== "straight_line" && (
                   <RouteLegend color="#1E7F4F" dash label={`Ambulance — ${nearestAmbulance.station.name}`} />
                 )}
-                {wantsFire && nearestFire && fireEta?.source === "road" && (
+                {wantsFire && nearestFire && fireEta && fireEta.source !== "straight_line" && (
                   <RouteLegend color="#C6362C" dash label={`Fire — ${nearestFire.station.name}`} />
                 )}
-                {wantsTowing && nearestTowing && towingEta?.source === "road" && (
+                {wantsTowing && nearestTowing && towingEta && towingEta.source !== "straight_line" && (
                   <RouteLegend color="#57534e" dash label={`Recovery — ${nearestTowing.station.name}`} />
                 )}
               </div>

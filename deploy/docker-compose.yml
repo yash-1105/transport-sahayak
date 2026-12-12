@@ -81,6 +81,11 @@ services:
       dockerfile: deploy/web.Dockerfile
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        # PUBLIC browser values only (referrer-restricted key + Map ID), inlined
+        # into the client bundle by Next.js. Never the server key.
+        NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY: ${NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY:-}
+        NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID: ${NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID:-}
+        NEXT_PUBLIC_MAP_PROVIDER: ${NEXT_PUBLIC_MAP_PROVIDER:-google}
     image: transport-sahayak-web:${GIT_COMMIT:-local}
     container_name: ts-web
     env_file:
@@ -93,6 +98,9 @@ services:
       SIGNALS_API_KEY: ${SIGNALS_API_KEY:-}
       SIGNALS_AGG_ORG_ID: ${SIGNALS_AGG_ORG_ID:-}
       SIGNALS_REGISTRY_API_KEY: ${SIGNALS_REGISTRY_API_KEY:-}
+      # Google Maps Platform server key (Routes / Places / Geocoding). RUNTIME
+      # only, web container only — never a build arg, never NEXT_PUBLIC_.
+      GOOGLE_MAPS_SERVER_KEY: ${GOOGLE_MAPS_SERVER_KEY:-}
       GIT_COMMIT: ${GIT_COMMIT:-unknown}
     volumes:
       - ${TS_DATA_DIR}/osm-pois:/data/osm-pois:ro

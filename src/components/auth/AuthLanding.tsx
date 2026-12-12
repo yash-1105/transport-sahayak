@@ -293,6 +293,15 @@ export default function AuthLanding({
             <p style={{ fontSize: 11, color: "#B4AFA2", textAlign: "center", margin: "22px 0 0", lineHeight: 1.5 }}>
               Prototype — accounts store a private safety profile behind sign-in. Emergency reporting never requires an account.
             </p>
+            <p style={{ fontSize: 10.5, color: "#B4AFA2", textAlign: "center", margin: "8px 0 0", lineHeight: 1.5 }}>
+              Maps, live traffic, nearby-place search and addresses are provided by Google Maps
+              (<a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>Google Privacy Policy</a>,{" "}
+              <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>Google Maps Terms</a>):
+              the map view and any location you pin or search are sent to Google to draw the map and compute
+              traffic-aware drive times. If Google is unavailable, a self-hosted OpenStreetMap map is used instead
+              (© OpenStreetMap contributors). Incident records, dispatch alerts and the voice/chat assistants use only
+              the self-hosted map services.
+            </p>
 
             {/* Staff access — discreet links at the very BOTTOM of the form flow,
                 so they scroll with the content and never overlap an input. (They

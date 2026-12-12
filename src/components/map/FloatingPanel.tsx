@@ -62,6 +62,10 @@ interface FloatingPanelProps {
   // Operators see the detailed report-card list; citizens/guests see an
   // aggregated density legend instead (never per-incident accident rows).
   isOperator: boolean;
+  /** Google Places "Search nearby" section (renders nothing off the Google map). */
+  googleSection?: React.ReactNode;
+  /** Keep the Google logo / attribution (map bottom-left) uncovered. */
+  googleLogoClearance?: boolean;
 }
 
 const CAPS: React.CSSProperties = {
@@ -178,7 +182,9 @@ export default function FloatingPanel(props: FloatingPanelProps) {
       style={{
         left: 14,
         top: 14,
-        bottom: 14,
+        // On the Google map, stop above the bottom-left Google logo and
+        // attribution, which must never be obscured.
+        bottom: props.googleLogoClearance ? 40 : 14,
         width: 342,
         background: "#fff",
         border: `1px solid ${C.border}`,
@@ -298,6 +304,13 @@ export default function FloatingPanel(props: FloatingPanelProps) {
                 <Switch on={c.active} />
               </div>
             ))}
+
+            {props.googleSection && (
+              <>
+                <div style={{ height: 1, background: C.hairline, margin: "10px 10px 2px" }} />
+                {props.googleSection}
+              </>
+            )}
 
             <div style={{ height: 1, background: C.hairline, margin: "10px 10px" }} />
             <div style={{ ...CAPS, padding: "2px 10px 4px" }}>

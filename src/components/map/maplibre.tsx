@@ -1,13 +1,12 @@
 "use client";
 
-// MapLibre GL JS map layer (self-hosted migration, 2026-12 — replaces
-// @vis.gl/react-google-maps + the Google Maps JavaScript API).
+// MapLibre GL JS map layer — the SELF-HOSTED FALLBACK map (the default since
+// the 2026-12 Google Maps restoration is googlemap.tsx). Used when Google Maps
+// is switched off, capped, or fails to load/authenticate (see mapkit.tsx).
+// App code imports the provider-neutral facade from "@/components/map/mapkit".
 //
-// Exposes the SAME small component/hook surface the app used from @vis.gl
-// (MapProvider≈APIProvider, Map, AdvancedMarker, InfoWindow, Polyline, useMap)
-// plus Circle / LatLngBounds stand-ins for google.maps.Circle /
-// google.maps.LatLngBounds, so the map components kept their layout,
-// markers, popups and behaviour with minimal edits.
+// Exposes the same small component/hook surface as the Google implementation
+// (MapProvider, Map, AdvancedMarker, InfoWindow, Polyline, useMap, Circle).
 //
 //  * Basemap: self-hosted OpenMapTiles-schema vector tiles (PMTiles archive of
 //    the regional OSM extract) + OSM Bright style, sprites and glyphs, all
@@ -17,6 +16,8 @@
 //    the translation happens here so existing thresholds keep their meaning.
 //  * Attribution (© OpenMapTiles © OpenStreetMap contributors) is always shown
 //    — required by the data licences, even where the UI hides other controls.
+//  * No traffic layer: there is no live-traffic source on this map, and the
+//    UI never implies one here.
 
 import React, {
   createContext,
@@ -32,8 +33,18 @@ import { createPortal } from "react-dom";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type * as ML from "maplibre-gl";
 
+import {
+  LatLngBounds,
+  type CircleHandle,
+  type CircleOptions,
+  type LatLngLiteral,
+  type MapApi as MapApiShape,
+  type MapClickEvent,
+  type MapListener,
+  type MarkerDragEndEvent,
+} from "./mapTypes";
+
 type MLModule = typeof ML;
-export type LatLngLiteral = { lat: number; lng: number };
 
 const ZOOM_OFFSET = 1; // Google zoom = engine zoom + 1
 const STYLE_URL = process.env.NEXT_PUBLIC_MAP_STYLE_URL ?? "/map/style.json";
@@ -72,11 +83,8 @@ function loadStyle(): Promise<ML.StyleSpecification> {
 }
 
 // ── Map facade (the google.maps.Map methods the app calls) ───────────────────
-export interface MapListener {
-  remove(): void;
-}
-
-export class MapApi {
+export class MapApi implements MapApiShape {
+  readonly kind = "local" as const;
   constructor(public readonly raw: ML.Map) {}
   getZoom(): number {
     return this.raw.getZoom() + ZOOM_OFFSET;
@@ -98,6 +106,13 @@ export class MapApi {
     if (b.isEmpty()) return;
     this.raw.fitBounds(b.toArray(), { padding, duration: 0 });
   }
+  getBoundsBox(): [number, number, number, number] | null {
+    const b = this.raw.getBounds();
+    return b ? [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()] : null;
+  }
+  easeTo(center: LatLngLiteral, zoom: number): void {
+    this.raw.easeTo({ center: [center.lng, center.lat], zoom: zoom - ZOOM_OFFSET, duration: 350 });
+  }
   /** "idle" | "click" | any MapLibre map event. */
   addListener(event: string, fn: () => void): MapListener {
     this.raw.on(event as keyof ML.MapEventType, fn);
@@ -112,29 +127,6 @@ export class MapApi {
   }
   setTilt(deg: number): void {
     this.raw.easeTo({ pitch: deg, duration: 300 });
-  }
-}
-
-export class LatLngBounds {
-  private minLat = Infinity;
-  private minLng = Infinity;
-  private maxLat = -Infinity;
-  private maxLng = -Infinity;
-  extend(p: LatLngLiteral): this {
-    this.minLat = Math.min(this.minLat, p.lat);
-    this.maxLat = Math.max(this.maxLat, p.lat);
-    this.minLng = Math.min(this.minLng, p.lng);
-    this.maxLng = Math.max(this.maxLng, p.lng);
-    return this;
-  }
-  isEmpty(): boolean {
-    return !Number.isFinite(this.minLat);
-  }
-  toArray(): [[number, number], [number, number]] {
-    return [
-      [this.minLng, this.minLat],
-      [this.maxLng, this.maxLat],
-    ];
   }
 }
 
@@ -162,19 +154,6 @@ let seq = 0;
 const nextId = (p: string) => `ts-${p}-${++seq}`;
 
 // ── Circle (stand-in for google.maps.Circle) ─────────────────────────────────
-export interface CircleOptions {
-  map: MapApi;
-  center: LatLngLiteral;
-  radius: number; // metres
-  strokeColor?: string;
-  strokeOpacity?: number;
-  strokeWeight?: number;
-  fillColor?: string;
-  fillOpacity?: number;
-  clickable?: boolean;
-  zIndex?: number;
-}
-
 function circlePolygon(c: LatLngLiteral, radiusM: number, steps = 64): GeoJSON.Feature<GeoJSON.Polygon> {
   const coords: [number, number][] = [];
   const dLat = radiusM / 111_320;
@@ -186,7 +165,7 @@ function circlePolygon(c: LatLngLiteral, radiusM: number, steps = 64): GeoJSON.F
   return { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [coords] } };
 }
 
-export class Circle {
+export class Circle implements CircleHandle {
   private id = nextId("circle");
   private map: ML.Map | null;
   private cancelReady: () => void;
@@ -200,7 +179,7 @@ export class Circle {
   };
 
   constructor(private o: CircleOptions) {
-    this.map = o.map.raw;
+    this.map = (o.map as MapApi).raw;
     const map = this.map;
     this.cancelReady = whenStyleReady(map, () => {
       if (this.map !== map) return;
@@ -271,10 +250,6 @@ export function useMap(): MapApi | null {
 }
 
 // ── <Map> ────────────────────────────────────────────────────────────────────
-export interface MapClickEvent {
-  detail: { latLng: LatLngLiteral | null };
-}
-
 export function Map({
   defaultCenter,
   defaultZoom,
@@ -364,9 +339,6 @@ export function Map({
 }
 
 // ── <AdvancedMarker> ─────────────────────────────────────────────────────────
-export interface MarkerDragEndEvent {
-  latLng: { lat(): number; lng(): number } | null;
-}
 export interface MarkerHandle {
   readonly element: HTMLElement;
 }

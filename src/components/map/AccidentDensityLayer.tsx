@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { Circle, useMap, type MapListener } from "@/components/map/maplibre";
+import { Circle, useMap, type MapListener } from "@/components/map/mapkit";
 import type { DbAccident } from "@/lib/types";
 import { C } from "@/lib/design";
 

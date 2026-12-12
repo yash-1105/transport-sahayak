@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useState } from "react";
-import { MapProvider, Map, AdvancedMarker, Circle, useMap } from "@/components/map/maplibre";
+import { MapProvider, Map, AdvancedMarker, Circle, useMap } from "@/components/map/mapkit";
 import { C, RADIUS } from "@/lib/design";
 import { CORRIDOR_CENTER } from "@/lib/corridorWaypoints";
 import { reverseGeocode } from "@/lib/geocode";
@@ -97,7 +97,6 @@ export default function LocationPicker({
         <div style={{ position: "relative", height: "min(48vh, 380px)", margin: "10px 18px 0", borderRadius: RADIUS.input, overflow: "hidden", border: `1px solid ${C.border}` }}>
           <MapProvider>
             <Map
-              mapId="DEMO_MAP_ID"
               defaultCenter={point}
               defaultZoom={initialZoom}
               gestureHandling="greedy"

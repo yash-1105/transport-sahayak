@@ -165,7 +165,7 @@ function StepContent({ step }: { step: TimelineStep }) {
       return (
         <div className="flex flex-col gap-0.5">
           <p className="text-xs font-semibold text-gray-800">{p.reportMode} report</p>
-          <p className="text-xs text-gray-500 leading-snug">{p.locationLabel}</p>
+          <p className="text-xs text-gray-500 leading-snug">{p.locationDisplayLabel || p.locationLabel}</p>
           <p className="text-[10px] font-mono text-gray-400">
             {p.location.lat.toFixed(5)} N, {p.location.lng.toFixed(5)} E
           </p>
@@ -245,12 +245,13 @@ function StepContent({ step }: { step: TimelineStep }) {
                 <span className="font-semibold">{p.entityName}</span>
                 <span className="text-gray-400">
                   {" "}· {p.roadDistanceKm.toFixed(1)} km / {Math.round(p.roadDurationMin)} min
+                  {p.source === "google_traffic" ? " · traffic" : p.source === "straight_line" ? " · straight-line" : ""}
                 </span>
               </p>
             );
           })}
           <p className="text-[10px] text-amber-700 italic">
-            {t("matchFreeFlowShort")}
+            {t(step.entries.some((e) => (e.payload as RouteEstimatedPayload).source === "google_traffic") ? "matchTrafficShort" : "matchFreeFlowShort")}
           </p>
         </div>
       );
@@ -357,7 +358,7 @@ function IncidentGroup({
             </span>
             {report && (
               <span className="text-[11px] text-gray-500 truncate">
-                {report.reportMode} · {report.locationLabel}
+                {report.reportMode} · {report.locationDisplayLabel || report.locationLabel}
               </span>
             )}
           </div>

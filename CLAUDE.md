@@ -11,11 +11,11 @@
 | # | Rule |
 |---|------|
 | 1 | **No fake real-time data presented as real.** No live ambulance GPS, no fake ETAs from invented traffic, no auto-escalation timers. Exception: a clearly-labelled **simulated** ambulance marker may animate along the actual highlighted route as a visual demo aid, as long as it is unmistakably tagged "Simulated" in the UI and never implies real vehicle tracking. |
-| 2 | **Drive times are road-network estimates** (self-hosted OSRM, no traffic feed) — labelled `"Est. drive time from [Facility], road-network estimate (no live traffic) — vehicle leaving now."` Never `"current traffic"` (there is no traffic source — never fabricate one) and never `"ambulance arriving in X."` We do not track ambulances. If a licensed traffic source is integrated later (behind `src/lib/server/routing.ts`), the label may say "current traffic" only for estimates that actually used it. |
+| 2 | **Drive times are estimates assuming departure now, labelled by source.** Google Routes `TRAFFIC_AWARE` (2026-12-12) → `"Estimated drive time from the facility, accounting for current traffic, assuming departure now."`; OSRM fallback → `"… road-network estimate (no live traffic) — vehicle leaving now."` "Current traffic" ONLY for estimates that actually came from Google (`etaSource === "google_traffic"`) — never on OSRM figures, never fabricated. Never `"ambulance arriving in X."` We do not track ambulances. |
 | 3 | **No phantom infrastructure.** If a feature needs field equipment that doesn't exist (GPS terminals, in-vehicle radios), don't build it. |
 | 4 | **Sample data must be labelled** — in code (`"sample": true` on every record) AND in the UI (amber banner on all four synthetic layers). |
 | 5 | **Dispatch alert = notification record only.** Who was notified, what was sent, when. No acknowledgement, crew status, or en-route status ever implied. |
-| 6 | **External POI sources are ingestion sources only.** Since 2026-12 the source is OpenStreetMap (offline extraction from the regional Geofabrik extract, `deploy/osm/extract_pois.py` → `src/lib/aggregator/osmSync.ts`, Data Origin `openstreetmap`, ODbL — attribution shown on the map). POI content lives ONLY in the Signals responder registry, limited to the minimum served fields (id, name, coordinates, address, phone, facility type). The frontend never reads POI sources directly. Google Places is no longer used and Google-derived content must not be reintroduced. |
+| 6 | **The responder registry is OSM + curated only.** Registry POIs come from OpenStreetMap (offline, `deploy/osm/extract_pois.py` → `src/lib/aggregator/osmSync.ts`, Data Origin `openstreetmap`, ODbL). **Google content (Places, ETAs, polylines, Google addresses) is display-only, on the Google map only**: never written to Postgres / the DPG / the registry, never in dispatch text, the incident record export, the voicebot's speech or any Novita prompt (use the independent OSRM/Nominatim figures — `independentDurationMin`, `locationLabel`). Never restore the old Places→registry sync (`googleSync.ts`). A Google Places result is a contact lookup, never a dispatchable responder. |
 
 ---
 
@@ -25,10 +25,11 @@
 |---------|--------|
 | Framework | Next.js 16 App Router + TypeScript, `output: "standalone"` (Docker) |
 | Styling | Tailwind CSS v4; fonts self-hosted via `@fontsource` (`next/font/local`) — no Google Fonts |
-| Map | **MapLibre GL JS 6** + **PMTiles** (OpenMapTiles schema, OSM Bright style) served from `/map/*`; React wrapper `src/components/map/maplibre.tsx` (Map / AdvancedMarker / InfoWindow / Circle / Polyline / useMap — API-compatible with the old `@vis.gl` usage); clustering via `supercluster` (`ClusteredLayer.tsx`) |
+| Map | **Google Maps JS** (`@vis.gl/react-google-maps`, real Map ID, Advanced Markers, `TrafficLayer` toggle) primary; **MapLibre GL JS 6 + PMTiles** fallback. Components import ONLY the facade `src/components/map/mapkit.tsx` (dispatches via `MapProvider` to `googlemap.tsx` / `maplibre.tsx`; shared types `mapTypes.ts`); provider state `src/store/mapProviderStore.ts` (server ticket `/api/maps/session`, `gm_authFailure` → local for the session); clustering via `supercluster` (`ClusteredLayer.tsx`) |
+| Google server layer | `src/lib/server/google/*` — `config` (switches/caps), `usage` (ledger `google_api_usage` + breaker), `client` (single attempt, field masks, dedup, key never logged), `routes`, `places`, `geocode`, `guard` (per-IP/user limits). Offline tests: `node scripts/google_maps_offline_test.mjs` (mocked fetch, no credits) |
 | POI / responder data | **Signals DPG responder registry** (Aggregator) — sole source of ALL responder/service entities (curated + synthetic fixtures, OSM POIs, volunteers) |
-| Routing / drive times | **OSRM** (self-hosted, MLD, car profile) behind `src/lib/server/routing.ts` — road-network estimates, NO traffic |
-| Geocoding | **Self-hosted Nominatim** (`/api/geocode/reverse`; backend forward geocoding for phone landmarks) — never the public endpoint |
+| Routing / drive times | **Google Routes** `TRAFFIC_AWARE` (`/api/routes/{matrix,single}` with `provider:"google"`, only from the browser on the Google map) + **OSRM** always computed alongside as the independent/persistable figure and fallback. Backend (`x-internal-token`) calls are always OSRM |
+| Geocoding | `POST /api/geocode/reverse {display:"google"}` → Google address (display) + Nominatim label (stored); `GET` = Nominatim only (voice/chat/volunteer). Landmark search: `/api/places/search` (Google) or `/api/geocode/search` (Nominatim). Never the public Nominatim endpoint |
 | Voice input (standalone mic dictation) | `/ws/voice` → **Novita** speech recognition (MiniMax `asr-1.0` served by Novita, `/v3/minimax-en/v1/speech_to_text`) — server-side energy VAD cuts utterances, one file request each, finals only, in order (`severity_engine/voice_stream.py`). Incremental, NOT native streaming. Voicebots still use Saaras. |
 | LLM (all tasks) | **Novita** (OpenAI-compatible) — `severity_engine/llm_reasoning.py`; per-task models, see `docs/MODEL_SELECTION.md` |
 | AI severity | Python rule-first engine (`severity_engine/engine.py`) via `/api/assess`; Novita only reads free text; heuristic fallback |
@@ -44,9 +45,10 @@ The whole stack runs on one office server as Docker Compose project **`transport
 (`deploy/docker-compose.yml`, always driven through `deploy/ts.sh`, which injects secrets from
 `~/.config/transport-sahayak/*.env`). Full runbook: **`SELF_HOSTED_DEPLOYMENT.md`**.
 
-- **Only external providers: Novita (LLM) and Sarvam (STT/TTS).** No Google Cloud / Maps / Gemini /
-  Vertex / Chirp / Cloud TTS, no Supabase, no Anthropic, no ElevenLabs — and **no other provider may be
-  added as a fallback**. Fallback models are other Novita models.
+- **External providers: Novita (LLM), Sarvam (STT/TTS) and Google Maps Platform for maps/traffic/
+  routing/Places/geocoding ONLY (restored 2026-12-12 — see the section below).** No Gemini / Vertex /
+  Chirp / Cloud TTS / any Google AI, no Supabase, no Anthropic, no ElevenLabs — and **no other provider
+  may be added as an AI fallback**. Fallback models are other Novita models.
 - Containers: `ts-proxy` (nginx, `127.0.0.1:8091` — the only published port), `ts-web`, `ts-backend`,
   `ts-app-db`, `ts-signals-api`/`-db`/`-redis`, `ts-osrm`, `ts-nominatim`. Data stores and internal
   map services are on an `internal: true` network.
@@ -115,6 +117,26 @@ The whole stack runs on one office server as Docker Compose project **`transport
   single archive, plaintext shredded, keep 14 / ≤2 GB, LAST_STATUS + syslog) and `verify-backup.sh`
   (cron Sun 03:17: restores into `--network none` tmpfs scratch Postgres, compares row counts). Key:
   `~/.config/transport-sahayak/backup.key` — excluded from archives; no off-server copy is configured.
+
+## Google Maps Platform restoration (2026-12-12) — READ BEFORE TOUCHING MAPS / ROUTING / PLACES
+
+Full detail: `SELF_HOSTED_DEPLOYMENT.md` §8. Rules:
+- **Keys:** `NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY` + `NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID` are web **build
+  args** (public, referrer-restricted). `GOOGLE_MAPS_SERVER_KEY` is **runtime env of `ts-web` only**
+  (IP-restricted to 187.127.173.101) — never a build arg, never `NEXT_PUBLIC_`, never logged (geocoding
+  puts it in the query string: `client.ts` logs api/status/ms only), never given to `ts-backend`.
+- **Cost:** every server call goes through `googleCall` → `reserve()` (switch + breaker + day/month cap);
+  every paid route also through `allowPaid` (per-IP/user). Single attempt, explicit field masks, no
+  pan/zoom-triggered searches, Place Details only when a card opens. Live tests cost money — budget them.
+- **Compliance:** Google values are display-only (see hard rule 6). `MatchingPanel` keeps
+  `independent*` OSRM figures next to every Google ETA; `persistableEta()` / `ReportPanel`'s briefing /
+  `incidentRecord.ts` / dispatch text must use those. `locationDisplayLabel` (Google address) is UI-only
+  and stripped before DPG publish (`signalsPublisher.forPublish`). Google polylines/vehicles carry
+  `source:"google"` and are hidden on the MapLibre map.
+- **Fallback:** `GOOGLE_MAPS_ENABLED=false` (web.env, recreate web) stops all server calls and map
+  tickets; `NEXT_PUBLIC_MAP_PROVIDER=local` + rebuild removes Google from the bundle. Keep OSRM,
+  Nominatim and the tile volumes — they are the fallback AND the independent figures.
+- Google's logo/attribution must stay visible (FloatingPanel `googleLogoClearance`, timeline pill inset).
 
 ## Voice Dispatcher — Python Backend (`app.py` + `severity_engine/`)
 
@@ -466,7 +488,7 @@ Event log entry types: `incident_received`, `duplicate_check`, `assessment_compl
 | Potholes | 12 synthetic defects | Assam PWD portal or crowdsourced feed |
 | Hospital beds | "Awaiting capacity feed" shown | Hospital FHIR endpoint or NHM aggregator |
 | Dispatch delivery | Message text logged only | SMS gateway (BSNL/TRAI sender ID) + delivery callback |
-| Live traffic | None (OSRM free-flow estimates) | A licensed traffic feed behind `src/lib/server/routing.ts` |
+| Live traffic | Google Routes `TRAFFIC_AWARE` (display) + Maps JS TrafficLayer; OSRM fallback | — (in place since 2026-12-12) |
 | Persistent state | Zustand in-memory | PostgreSQL append-only events table |
 
 ---
@@ -521,5 +543,6 @@ Email/password accounts with two user-owned datasets, added 2026-07. **Client-on
 | `SARVAM_API_KEY` / Sarvam down | No voice (STT/TTS); chat and the rest of the app unaffected |
 | Bulbul `as-IN` (beta-gated) | Assamese replies as on-screen text (`tts_text`) |
 | Signals keys / DPG down | Responder layers empty (`source:"no_key"`/`"unavailable"`, last-good cache if any); mirroring is a no-op |
-| OSRM down | Matching falls back to straight-line ranking, no polylines (labelled) |
-| Nominatim down | Pins show coordinates instead of an address |
+| OSRM down | Google ETAs still display (no persistable figure → dispatch text says the road-network estimate is unavailable); with Google also off: straight-line ranking, no polylines (labelled) |
+| Nominatim down | Stored label = coordinates; display uses Google's address if available |
+| Google off / capped / key rejected | MapLibre map, OSRM ETAs, Nominatim addresses, no Places search (all labelled) |

@@ -57,11 +57,19 @@ export function publishVolunteer(volunteer: VolunteerMirror): void {
     .catch(() => {});
 }
 
+// Google-derived display text (Google address) never leaves the browser for the
+// DPG — only the independent (Nominatim / user-typed) label is published.
+function forPublish(incident: AccidentReport): AccidentReport {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { locationDisplayLabel, ...rest } = incident;
+  return rest;
+}
+
 export function publishIncident(incident: AccidentReport): void {
   setSync(incident.id, "pending");
   const call = postJson<{ source: string; itemId?: string }>(
     "/api/signals/publish-incident",
-    { incident },
+    { incident: forPublish(incident) },
   ).then((data) => {
     if (data?.source === "signals" && data.itemId) {
       setSync(incident.id, "published", data.itemId);
@@ -83,7 +91,7 @@ export function publishAssessment(incident: AccidentReport, assessment: Assessme
       if (!itemId) return;
       const res = await postJson<{ source: string }>("/api/signals/update-incident", {
         itemId,
-        incident,
+        incident: forPublish(incident),
         assessment,
       });
       if (res?.source === "signals") bumpActivity();

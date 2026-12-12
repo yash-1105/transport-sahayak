@@ -1,12 +1,16 @@
-// Routing-provider abstraction (self-hosted migration, 2026-12).
+// Routing-provider abstraction.
 //
-// Today's provider is a self-hosted OSRM (MLD, car profile) over the regional
-// OpenStreetMap extract. It computes ROAD-NETWORK drive times from typical
-// speed profiles — it has NO live-traffic input, so every caller labels these
-// as "road-network estimate (no live traffic)", never as current traffic and
-// never as an arrival time. A legitimate traffic-data source can be added
-// later by implementing RoutingProvider (and setting trafficAware: true) —
-// the /api/routes/* handlers and the UI stay unchanged.
+// Two providers (2026-12 Google Maps restoration):
+//  * Google Routes API (src/lib/server/google/routes.ts) — TRAFFIC_AWARE, the
+//    PRIMARY provider when the browser is showing a Google map. Labelled
+//    "accounting for current traffic … assuming departure now".
+//  * Self-hosted OSRM (MLD, car profile, regional OSM extract) — FALLBACK and
+//    the INDEPENDENT estimate. Typical-speed road-network times with NO live
+//    traffic; labelled "road-network estimate (no live traffic)". OSRM is also
+//    the only provider whose output may be spoken by the voicebot, sent to an
+//    AI model, or shown on the non-Google (MapLibre) fallback map — Google
+//    Routes content may not be (Google Maps Platform terms).
+// Neither is ever an arrival time: we do not track vehicles.
 
 export interface LatLng {
   lat: number;
@@ -78,6 +82,7 @@ class OsrmProvider implements RoutingProvider {
   }
 }
 
+/** The self-hosted OSRM provider (independent, no traffic), or null if unset. */
 export function getRoutingProvider(): RoutingProvider | null {
   const url = process.env.OSRM_URL?.trim();
   return url ? new OsrmProvider(url.replace(/\/+$/, "")) : null;

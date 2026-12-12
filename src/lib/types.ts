@@ -226,8 +226,14 @@ export interface RankedHospital {
   hospital: HospitalCandidate;
   rank: 1 | 2 | 3;
   straightLineKm: number;
-  roadDistanceKm: number | null;  // from the routing provider (OSRM) — null until fetched
-  roadDurationMin: number | null; // from the routing provider (OSRM road-network estimate, no live traffic) — null until fetched
+  roadDistanceKm: number | null;  // from the routing provider — null until fetched
+  roadDurationMin: number | null; // Google traffic-aware OR OSRM road-network estimate (see etaSource) — null until fetched
+  /** Which provider produced roadDistanceKm/roadDurationMin. */
+  etaSource?: RouteEstimateSource;
+  /** OSRM (no traffic) figures alongside a Google estimate — the only figures
+   *  that may go into persisted dispatch text, Signals, speech or AI prompts. */
+  independentDistanceKm?: number | null;
+  independentDurationMin?: number | null;
   matchScore: number;
   specialtyMatches: string[];
   routeCoords: [number, number][] | null; // [lat, lng] pairs
@@ -240,6 +246,9 @@ export interface NearestPolice {
   roadDistanceKm: number | null;
   roadDurationMin: number | null;
   routeCoords: [number, number][] | null;
+  etaSource?: RouteEstimateSource;
+  independentDistanceKm?: number | null;
+  independentDurationMin?: number | null;
 }
 
 export interface NearestFireStation {
@@ -283,7 +292,12 @@ export interface AccidentReport {
   timestamp: string; // ISO 8601
   reportMode: "SOS" | "TEXT" | "VOICE" | "DISPATCHER" | "CHAT";
   location: GeoPoint;
+  /** INDEPENDENT label (self-hosted Nominatim / user landmark / coordinates) —
+   *  the only label persisted, published to Signals, put in SMS text or sent to AI. */
   locationLabel: string;
+  /** Display-only label (Google address while on the Google map). Never
+   *  persisted or sent anywhere — Google Maps content restrictions. */
+  locationDisplayLabel?: string;
   vehiclesInvolved: number | null;   // null when unknown (e.g. SOS)
   estimatedCasualties: number | null; // null when unknown
   description: string;
@@ -322,8 +336,25 @@ export interface RouteEstimatedPayload {
   entityType: "HOSPITAL" | "POLICE" | "FIRE" | "TOWING" | "AMBULANCE";
   roadDistanceKm: number;
   roadDurationMin: number;
-  disclaimer: "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.";
+  /** Where the estimate came from: Google Routes (traffic-aware), self-hosted
+   *  OSRM (road network, no traffic) or a straight-line fallback. */
+  source?: RouteEstimateSource;
+  /** OSRM road-network estimate computed alongside a Google route — the only
+   *  figures the voice/chat briefing may use (Google drive times must not be
+   *  converted to speech or given to an AI model). Null when unavailable. */
+  independentDistanceKm?: number | null;
+  independentDurationMin?: number | null;
+  disclaimer: string;
 }
+
+export type RouteEstimateSource = "google_traffic" | "osrm" | "straight_line";
+
+export const ETA_DISCLAIMER: Record<RouteEstimateSource, string> = {
+  google_traffic:
+    "Estimated drive time from the facility, accounting for current traffic, assuming departure now. Source: Google Maps. Not an arrival time — we do not track ambulances.",
+  osrm: "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.",
+  straight_line: "Straight-line distance at an assumed average speed — not a road route. We do not track ambulances.",
+};
 
 export interface UserReportedPothole {
   id: string;

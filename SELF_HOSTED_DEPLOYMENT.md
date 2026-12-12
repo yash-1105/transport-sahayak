@@ -2,12 +2,16 @@
 
 Everything runs on one office server as the independent Docker Compose project
 **`transport-sahayak`**. External providers are limited to **Novita** (LLM
-reasoning) and **Sarvam** (speech). There is no Google Cloud, Google Maps,
-Gemini, Vertex, Supabase, Vercel, Railway, Anthropic or ElevenLabs dependency.
+reasoning), **Sarvam** (speech) and — since 2026-12-12, for **mapping, live
+traffic, traffic-aware routing, Places and geocoding only** — **Google Maps
+Platform** (§8), with the self-hosted MapLibre/OSRM/Nominatim stack as an
+automatic fallback. There is no Gemini, Vertex, Google Cloud Speech/TTS,
+Supabase, Vercel, Railway, Anthropic or ElevenLabs dependency.
 
 > POC disclaimer (unchanged): nothing here dispatches real vehicles, tracks
 > ambulances or receives facility acknowledgements. Dispatch is a notification
-> record only; drive times are road-network estimates (see §8).
+> record only; drive times are estimates assuming departure now — traffic-aware
+> (Google) or road-network (OSRM fallback), always labelled (see §8).
 
 ---
 
@@ -40,10 +44,10 @@ Gemini, Vertex, Supabase, Vercel, Railway, Anthropic or ElevenLabs dependency.
 | Assamese voicebot | Saaras → Gemini → ElevenLabs | Saaras `as-IN` → Novita → Bulbul `as-IN` **when Sarvam enables it**; on-screen text until then (§5) |
 | `/ws/voice` STT | Google Chirp | Sarvam Saaras v3 streaming |
 | Accounts / data | Supabase (auth + RLS, browser-direct) | Local PostgreSQL + backend auth (scrypt, HttpOnly session cookie, CSRF, rate limits) |
-| Map | Google Maps JS | MapLibre GL 6 + self-hosted PMTiles (OpenMapTiles schema, OSM Bright) |
-| Routing / ETAs | Google Routes `TRAFFIC_AWARE` | OSRM road-network estimates (**no live traffic**) |
-| Geocoding | Nominatim public + Google | Self-hosted Nominatim (NE-India extract) |
-| POI ingestion → registry | Google Places sync | Offline OSM extraction → Aggregator registry |
+| Map | Google Maps JS | **Google Maps JS + live traffic layer (2026-12-12)**; fallback MapLibre GL 6 + self-hosted PMTiles |
+| Routing / ETAs | Google Routes `TRAFFIC_AWARE` | **Google Routes `TRAFFIC_AWARE` (display)** + OSRM (independent figures, fallback) |
+| Geocoding | Nominatim public + Google | Google Geocoding (display) + self-hosted Nominatim (stored label, fallback) |
+| POI ingestion → registry | Google Places sync | Offline OSM extraction → Aggregator registry (Google Places is on-demand display only, **never** ingested) |
 | Signals DPG | Railway | Self-hosted container, same contract |
 | Hosting | Vercel + Railway | This server, Compose project `transport-sahayak` |
 
@@ -63,12 +67,21 @@ Directory layout (all under `/home/claudeuser/Yash`):
 
 | File | Contents | Origin |
 |---|---|---|
-| `secrets.env` | `NOVITA_API_KEY`, `NOVITA_BASE_URL`, `SARVAM_API_KEY`, `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL` | provided |
+| `secrets.env` | `NOVITA_API_KEY`, `NOVITA_BASE_URL`, `SARVAM_API_KEY`, `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY`, `NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID`, `GOOGLE_MAPS_SERVER_KEY` | provided |
 | `generated.env` | `APP_DB_PASSWORD`, `SIGNALS_DB_PASSWORD`, `SIGNALS_REDIS_PASSWORD`, `NOMINATIM_PASSWORD`, `SESSION_SECRET`, `WS_TICKET_SECRET`, `BACKEND_INTERNAL_TOKEN`, `EXOTEL_WS_TOKEN`, `SIGNALS_AUTH_SECRET`, `SIGNALS_PII_KEY` | generated (`openssl rand`) |
 | `signals-keys.env` | `SIGNALS_AGG_ORG_ID`, `SIGNALS_API_KEY`, `SIGNALS_REGISTRY_API_KEY`, `SIGNALS_SERVICE_ORG_ID`, `SIGNALS_SERVICE_KEY` | written by `ts.sh bootstrap-signals` |
 
 `deploy/ts.sh` passes these to Compose with `--env-file`; nothing secret is in
-the repo, in images, or in `NEXT_PUBLIC_*`. Generate a fresh `generated.env`:
+the repo, in images, or in `NEXT_PUBLIC_*`.
+
+Google Maps values (see §8): the **browser key** and **Map ID** are *public by
+design* — they are web build args, inlined into the client bundle, and the key is
+protected by its HTTP-referrer restriction (`https://srv1702669.hstgr.cloud/*`).
+The **server key** (`GOOGLE_MAPS_SERVER_KEY`) is runtime env of `ts-web` ONLY —
+never a build arg, never `NEXT_PUBLIC_`, never in an image layer or a log, and
+`ts-backend` does not receive it. Changing the browser key or Map ID needs a web
+rebuild (`deploy/ts.sh up -d --build web`); changing the server key only a
+recreate (`deploy/ts.sh up -d web`). Generate a fresh `generated.env`:
 
 ```bash
 umask 077; f=~/.config/transport-sahayak/generated.env
@@ -329,36 +342,144 @@ migrator takes an advisory lock and records applied files in
 
 ---
 
-## 8. Maps, routing, geocoding
+## 8. Maps, routing, geocoding — Google Maps Platform with a self-hosted fallback
 
-- **Data:** © OpenStreetMap contributors (ODbL), shown in the map attribution.
-  The source extract is Geofabrik `asia/india/north-eastern-zone`, which covers
-  all of Assam. Tiles use the OpenMapTiles schema with the OSM Bright style
-  (BSD-3 / CC-BY 4.0) and Noto Sans glyphs. Everything is served from `/map/*`;
-  no public tile server is contacted.
-- **Drive times:** OSRM road-network estimates using typical free-flow speeds.
-  There is **no live traffic source**. The UI wording now reads "road-network
-  estimate, no live traffic" instead of "current traffic". The routing calls sit
-  behind `src/lib/server/routing.ts`, so a licensed traffic provider can be
-  added later.
-- **Geocoding:** self-hosted Nominatim. It handles reverse geocoding for pins and
-  forward landmark geocoding for phone calls. The public Nominatim endpoint is
-  never called.
+Since 2026-12-12 the **primary** map experience is Google Maps Platform again
+(map, real-time traffic, traffic-aware drive times, nearby-facility search with
+phone numbers, addresses). The self-hosted MapLibre / OSRM / Nominatim stack is
+kept, running, and used **automatically** whenever Google is disabled, capped,
+failing or unconfigured. Google Cloud is used for mapping, routing, Places and
+geocoding **only** — no Google AI/speech service is used (voice stays Sarvam,
+reasoning stays Novita).
+
+### 8.1 Google APIs in use
+
+| Feature | API (SKU) | Where it is called | When |
+|---|---|---|---|
+| Base map + markers | Maps JavaScript API, Dynamic Maps (with the Map ID → Advanced Markers) | browser, browser key | once per page load, after a server-issued map ticket (`POST /api/maps/session`) |
+| Live traffic overlay | Maps JS `TrafficLayer` (no separate SKU found) | browser | only while the user has the **Live traffic** toggle on; attached/detached, never recreates the map |
+| Drive times for matching | Routes API `computeRouteMatrix`, `TRAFFIC_AWARE` (Pro, billed **per element**) | `ts-web` `/api/routes/matrix`, server key | once per incident (≤ 10 origins × 1 destination) |
+| Route polylines | Routes API `computeRoutes`, `TRAFFIC_AWARE` (Pro) | `ts-web` `/api/routes/single`, server key | ≤ 2–5 per incident (top hospital, police, sim. vehicles) |
+| Nearby facility search | Places API (New) Nearby Search (Pro mask: id, name, address, location, type, status, maps link) | `ts-web` `/api/places/nearby` | only on an explicit **Search this area** tap — never on pan/zoom |
+| Towing search | Places API (New) Text Search (`"vehicle towing service"`, Pro mask) + name filter | same | Google has no towing place type; results without tow/recovery/crane in the name are dropped |
+| Landmark search | Places API (New) Text Search (Pro mask, ≤ 5) | `ts-web` `/api/places/search` | explicit **Find** in the report form |
+| Phone / hours for one facility | Place Details (Enterprise mask: phone, hours, open-now, rating) | `ts-web` `/api/places/details` | only when a Google result card is opened |
+| Phone for a registry facility | Text Search **IDs only** (free) → Place Details | `ts-web` `/api/places/match` | only on an explicit **Find phone & hours on Google** tap; accepted only within 500 m |
+| Address for display | Geocoding API (reverse) | `ts-web` `POST /api/geocode/reverse` | once per pin / SOS |
+
+`TRAFFIC_AWARE` (not `TRAFFIC_AWARE_OPTIMAL`): same Pro price, but `_OPTIMAL`
+caps the matrix at 100 elements and is slower; for a ≤ 10-element emergency
+matrix the extra precision is not worth the added latency. `departureTime` is
+omitted (= now). Every call sends an explicit `X-Goog-FieldMask`; nothing is
+retried (single attempt, 8 s timeout, then the local fallback).
+
+**ETA label (Google):** "Estimated drive time from the facility, accounting for
+current traffic, assuming departure now." — never an arrival time, never
+"dispatched"/"en route"; we do not track vehicles. **OSRM fallback label:**
+"road-network estimate (no live traffic) — vehicle leaving now". OSRM results
+are never labelled traffic-aware.
+
+### 8.2 Keys, restrictions, Map ID
+
+| Value | Restriction (set in Google Cloud) | Injected into |
+|---|---|---|
+| `NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY` | HTTP referrer `https://srv1702669.hstgr.cloud/*`; API restriction: Maps JavaScript API | web **build arg** (public by design) |
+| `NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID` | — (not secret) | web **build arg** |
+| `GOOGLE_MAPS_SERVER_KEY` | IP address `187.127.173.101` (the containers egress over IPv4 via this address — the edge network has IPv6 disabled); API restriction: Routes, Places (New), Geocoding | `ts-web` **runtime env only** |
+
+The Map ID is required for Advanced Markers; `DEMO_MAP_ID` is not used. Google's
+logo and attribution are always visible (the floating panel and timeline pill
+are inset above the bottom-left logo on the Google map).
+
+If the browser key is rejected (`gm_authFailure`) or the Maps JS script fails to
+load, the page switches to the local map for the rest of the browser session
+(`sessionStorage ts_gmaps_failed`).
+
+### 8.3 What Google content may be used for (and what it may not)
+
+- **Display only, on the Google map only.** Google ETAs, polylines, place
+  results, phone numbers, hours and Google addresses are shown in the UI while
+  the Google map is displayed. They are **never shown on the MapLibre map**
+  (Google polylines are filtered out when the page falls back).
+- **Never persisted / published / spoken / sent to an LLM.** Matching computes
+  an **independent OSRM figure alongside** every Google estimate; incident
+  records, the event log's persisted values, dispatch alert text, the Signals
+  DPG mirror, the exportable incident record, the voicebot's spoken closing
+  briefing and every Novita prompt use only the OSRM / Nominatim / user-typed
+  values. Calls from the Python backend (`x-internal-token`) are always served
+  by OSRM. The display-only `locationDisplayLabel` is stripped before anything
+  is posted to the DPG.
+- **No bulk download / mirroring.** Places results live in browser memory for
+  the current page only (details cached ≤ 5 min in-page). Nothing from Google is
+  written to PostgreSQL, the Signals DPG or the responder registry.
+- **Dispatch targets are unchanged.** Matching still ranks the registry's
+  curated + OSM hospitals and police (the only valid dispatch targets — every
+  dispatch action resolves a registry item by Facility ID); Google only supplies
+  their traffic-aware drive time. A Google Places result is a *contact lookup*,
+  never a responder: it cannot be dispatched to and is not classified as one.
+- **Difference from the historical approach (until 2026-12):** the old
+  `googleSync.ts` periodically pulled Google Places along the corridor and wrote
+  them **into the responder registry**. That is not restored — it stored Google
+  content outside Google's terms and blurred the line between "a business
+  Google lists" and "a verified responder". The registry's POIs stay OSM
+  (`deploy/ts.sh ingest-osm`, ODbL).
+- Opening hours and ratings are Google's listing data, labelled as such — **not
+  verified emergency availability**. A missing phone number is shown as "not
+  listed on Google", never guessed. Phone links are click-to-call (`tel:`),
+  never auto-dialled.
+
+### 8.4 Cost controls
+
+| Control | Where |
+|---|---|
+| Per-API daily + monthly caps (defaults below Google's free monthly usage caps; matrix counts **elements**) | `src/lib/server/google/config.ts`, override `GOOGLE_CAP_<API>_DAY/_MONTH` in `deploy/config/web.env` |
+| Usage ledger (per UTC day, per API: requests, elements, errors; no user data) | table `google_api_usage` (migration `0002`), operator view `GET /api/maps/usage` |
+| Circuit breaker: auth/billing errors → 30 min (billing opens **every** server API), quota/429 → 10 min | `usage.ts` (`GOOGLE_BREAKER_AUTH_MS`, `GOOGLE_BREAKER_QUOTA_MS`) |
+| Per-IP + per-signed-in-user limits on every paid route (exceeded → local fallback, emergency flow never blocked) | `guard.ts` `allowPaid` |
+| In-flight de-duplication of identical requests; client reuse of an unchanged search; details cache | `client.ts`, `GooglePlaces.tsx` |
+| Bounded sizes: matrix ≤ 10 origins, Nearby ≤ 10 results / ≤ 10 km, Text ≤ 5 results, query ≤ 100 chars, body ≤ 16 KB, service area = India bbox | `config.ts`, route handlers |
+| No retries; no searches on pan/zoom; Place Details only on open | everywhere |
+
+Default caps (day / month): map loads 300 / 9 000 · Compute Routes 150 / 4 500 ·
+Route Matrix elements 150 / 4 500 · Nearby 100 / 3 000 · Text 100 / 3 000 ·
+Text IDs-only 300 / 9 000 · Place Details 30 / 900 · Geocoding 300 / 9 000.
+Billing settings and Google-side quotas were **not** changed by this work.
+
+### 8.5 Kill switches and rollback
+
+| Goal | Do |
+|---|---|
+| Stop ALL server-side Google calls now | `GOOGLE_MAPS_ENABLED=false` in `deploy/config/web.env` → `deploy/ts.sh up -d web` (no rebuild). Map tickets also stop → every new page loads the local map. |
+| Stop one API | `GOOGLE_ROUTES_ENABLED` / `GOOGLE_PLACES_ENABLED` / `GOOGLE_PLACE_DETAILS_ENABLED` / `GOOGLE_GEOCODING_ENABLED` / `GOOGLE_MAPS_JS_ENABLED` = `false`, then `deploy/ts.sh up -d web` |
+| Remove Google from the bundle entirely | `NEXT_PUBLIC_MAP_PROVIDER=local deploy/ts.sh up -d --build web` (or blank the browser key) |
+| Full code rollback | redeploy the previous commit: `git checkout <sha> && deploy/ts.sh up -d --build web` (migration `0002` is additive and harmless to older code) |
+
+### 8.6 Self-hosted fallback services (kept)
+
+- **Data:** © OpenStreetMap contributors (ODbL), shown in the fallback map's
+  attribution. Extract: Geofabrik `asia/india/north-eastern-zone` (all of
+  Assam). Tiles: OpenMapTiles schema, OSM Bright style (BSD-3 / CC-BY 4.0),
+  Noto Sans glyphs, all served from `/map/*`.
+- **OSRM** — road-network estimates at typical speeds, **no traffic**. Always
+  computed (also as the independent figure behind every Google ETA).
+- **Nominatim** — reverse geocoding (the persisted, independent label), forward
+  landmark geocoding for phone calls and the report form's fallback search
+  (`GET /api/geocode/search`). The public Nominatim endpoint is never called.
 - **POIs:** refresh with `deploy/scripts/prepare-map-data.sh osm`, then `pois`,
   then `deploy/ts.sh ingest-osm`.
+- **Overhead (measured 2026-12-12, idle):** `ts-osrm` ≈ 390 MiB RAM, data
+  ≈ 0.9 GB; `ts-nominatim` ≈ 350 MiB RAM, DB volume ≈ 1.7 GB (no flatnode — see
+  §13); tiles + map assets ≈ 0.3 GB; CPU ≈ 0 when idle. Keeping them costs well
+  under 1 GB RAM and ≈ 3 GB disk and buys a working map, ETAs and addresses when
+  Google is unavailable — **do not delete the mapping volumes.**
 
-**Capability differences from Google:**
-
-| | Google (before) | OSM (now) |
+| | Google (primary) | Self-hosted fallback |
 |---|---|---|
-| Fuel stations | ≈151 | 38 |
-| Police stations | — | 11, plus the 5 curated ones |
-| Live traffic in ETAs | yes | none |
-| Opening hours | yes | none |
-| Ratings | yes | none |
-
-Coverage is otherwise similar: hospitals 71, pharmacies 214, car repair 179.
-Google Places content was **not** reused.
+| Live traffic overlay / traffic-aware ETAs | yes | none (labelled) |
+| Facility search | on demand, Places API | registry layers (OSM + curated) |
+| Phone numbers | Place Details on demand | registry where present |
+| Opening hours / ratings | Google listing data (not verified availability) | none |
+| Addresses | Google (display) + Nominatim (stored) | Nominatim |
 
 ---
 

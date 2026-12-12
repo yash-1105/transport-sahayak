@@ -6,7 +6,9 @@ import type {
   AssessmentResult,
   RankedHospital,
   NearestPolice,
+  RouteEstimateSource,
 } from "@/lib/types";
+import { ETA_DISCLAIMER } from "@/lib/types";
 
 interface EventLogState {
   entries: EventLogEntry[];
@@ -24,7 +26,10 @@ interface EventLogState {
     entityName: string,
     entityType: "HOSPITAL" | "POLICE" | "FIRE" | "TOWING" | "AMBULANCE",
     roadDistanceKm: number,
-    roadDurationMin: number
+    roadDurationMin: number,
+    source?: RouteEstimateSource,
+    independentDistanceKm?: number | null,
+    independentDurationMin?: number | null
   ) => void;
   appendDispatch: (dispatch: DispatchRecord) => void;
   appendDuplicateFlagged: (
@@ -89,7 +94,10 @@ export const useEventLog = create<EventLogState>((set) => ({
     entityName,
     entityType,
     roadDistanceKm,
-    roadDurationMin
+    roadDurationMin,
+    source = "osrm",
+    independentDistanceKm,
+    independentDurationMin
   ) =>
     set((state) => ({
       entries: [
@@ -105,8 +113,12 @@ export const useEventLog = create<EventLogState>((set) => ({
             entityType,
             roadDistanceKm,
             roadDurationMin,
-            disclaimer:
-              "Est. drive time from facility, road-network estimate (no live traffic) — vehicle leaving now. We do not track ambulances.",
+            source,
+            // Non-Google estimates ARE independent; Google ones carry the OSRM
+            // figures computed alongside (or null).
+            independentDistanceKm: source === "google_traffic" ? independentDistanceKm ?? null : roadDistanceKm,
+            independentDurationMin: source === "google_traffic" ? independentDurationMin ?? null : roadDurationMin,
+            disclaimer: ETA_DISCLAIMER[source],
           },
         } satisfies EventLogEntry,
       ],

@@ -9,7 +9,7 @@
 // never un-sends a notification already logged.
 
 import { useEffect, useMemo, useState } from "react";
-import { MapProvider, Map, AdvancedMarker, LatLngBounds, useMap } from "@/components/map/maplibre";
+import { MapProvider, Map, AdvancedMarker, LatLngBounds, useMap } from "@/components/map/mapkit";
 import { C, RADIUS } from "@/lib/design";
 import type { DbAccident } from "@/lib/types";
 import type { AmbiguityCluster } from "@/lib/ambiguity";
@@ -193,7 +193,7 @@ export default function AmbiguityCompareModal({
           {members.every((m) => typeof m.lat === "number" && typeof m.lng === "number") && (
             <div style={{ height: 200, position: "relative", borderBottom: `1px solid ${C.hairline}` }}>
               <MapProvider>
-                <Map mapId="DEMO_MAP_ID" defaultCenter={{ lat: members[0].lat, lng: members[0].lng }} defaultZoom={15} gestureHandling="greedy" disableDefaultUI className="absolute inset-0 w-full h-full">
+                <Map defaultCenter={{ lat: members[0].lat, lng: members[0].lng }} defaultZoom={15} gestureHandling="greedy" disableDefaultUI className="absolute inset-0 w-full h-full">
                   <FitBounds members={members} />
                   {members.map((m, i) => (
                     <AdvancedMarker key={m.id} position={{ lat: m.lat, lng: m.lng }} title={`Report ${i + 1}`}>

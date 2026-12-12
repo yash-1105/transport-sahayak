@@ -2,11 +2,12 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import Supercluster from "supercluster";
-import { AdvancedMarker, useMap } from "@/components/map/maplibre";
+import { AdvancedMarker, useMap } from "@/components/map/mapkit";
 
 // A layer of map markers that clusters into category-coloured count badges
-// (supercluster — replaced @googlemaps/markerclusterer in the 2026-12
-// self-hosted migration). One index per layer keeps every cluster badge a
+// (supercluster — provider-neutral, so clustering behaves identically on the
+// Google map and on the self-hosted MapLibre fallback; it replaced
+// @googlemaps/markerclusterer in 2026-12). One index per layer keeps every cluster badge a
 // single category colour (matching the design's per-category count badges).
 // Individual markers keep their rich custom pins + click-to-open-InfoWindow
 // behaviour; clustering only hides/shows them as the map zooms. Clicking a
@@ -60,14 +61,13 @@ export default function ClusteredLayer({ items, color }: { items: ClusterItem[];
   useEffect(() => {
     if (!map) return;
     const update = () => {
-      const b = map.raw.getBounds();
-      setView({
-        bbox: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
-        zoom: Math.floor(map.raw.getZoom()),
-      });
+      const bbox = map.getBoundsBox();
+      if (!bbox) return;
+      // Index is built for 512-px tiles (extent 512): cluster zoom = Google zoom − 1.
+      setView({ bbox, zoom: Math.max(0, Math.floor(map.getZoom() - 1)) });
     };
     update();
-    const l = map.addListener("moveend", update);
+    const l = map.addListener("idle", update);
     return () => l.remove();
   }, [map]);
 
@@ -99,8 +99,9 @@ export default function ClusteredLayer({ items, color }: { items: ClusterItem[];
               zIndex={1000 + (p.point_count ?? 0)}
               onClick={() => {
                 if (!map) return;
-                const z = Math.min(index.getClusterExpansionZoom(id), 18);
-                map.raw.easeTo({ center: [lng, lat], zoom: z, duration: 350 });
+                // Expansion zoom is in index (512-px) units → Google zoom = +1.
+                const z = Math.min(index.getClusterExpansionZoom(id) + 1, 19);
+                map.easeTo({ lat, lng }, z);
               }}
             >
               <ClusterBadge count={p.point_count ?? 0} color={color} />

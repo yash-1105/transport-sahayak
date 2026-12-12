@@ -165,7 +165,7 @@ export default function IncidentRecord({
           <Section title={t("recordSectionLocation")}>
             {report ? (
               <div className="flex flex-col gap-1">
-                <p className="text-sm font-semibold text-gray-900">{report.locationLabel || "—"}</p>
+                <p className="text-sm font-semibold text-gray-900">{report.locationDisplayLabel || report.locationLabel || "—"}</p>
                 <p className="text-[11px] font-mono text-gray-400">
                   {t("recordGPS")}: {report.location.lat.toFixed(5)}°N, {report.location.lng.toFixed(5)}°E
                 </p>
@@ -268,7 +268,7 @@ export default function IncidentRecord({
                         label={t("recordDriveTime")}
                         value={
                           rh.roadDurationMin != null
-                            ? `${Math.round(rh.roadDurationMin)} ${t("min")} (${t("freeFlow")})`
+                            ? `${Math.round(rh.roadDurationMin)} ${t("min")} (${t(rh.etaSource === "google_traffic" ? "withTraffic" : "freeFlow")})`
                             : t("recordNotAvail")
                         }
                       />
@@ -314,7 +314,7 @@ export default function IncidentRecord({
                   label={t("recordDriveTime")}
                   value={
                     nearestPolice.roadDurationMin != null
-                      ? `${Math.round(nearestPolice.roadDurationMin)} ${t("min")} (${t("freeFlow")})`
+                      ? `${Math.round(nearestPolice.roadDurationMin)} ${t("min")} (${t(nearestPolice.etaSource === "google_traffic" ? "withTraffic" : "freeFlow")})`
                       : t("recordNotAvail")
                   }
                 />
@@ -334,11 +334,12 @@ export default function IncidentRecord({
                     <span className="font-semibold text-gray-800 w-32 flex-shrink-0 truncate">{r.entityName}</span>
                     <span className="text-gray-600">
                       {r.roadDistanceKm.toFixed(1)} {t("km")} · {Math.round(r.roadDurationMin)} {t("min")}
+                      {r.source && r.source !== "straight_line" && <span className="text-gray-400"> · {t(r.source === "google_traffic" ? "withTraffic" : "freeFlow")}</span>}
                     </span>
                   </div>
                 ))}
                 <p className="text-[10px] text-amber-700 italic mt-1">
-                  ⚠ {t("matchFreeFlow")}
+                  ⚠ {t(routes.some((r) => r.source === "google_traffic") ? "matchTraffic" : "matchFreeFlow")}
                 </p>
               </div>
             ) : (
