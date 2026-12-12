@@ -168,6 +168,12 @@ export default function PWAHome() {
       {/* ── Footer (safe-area bottom) ── */}
       <div style={{ padding: "10px 20px calc(14px + env(safe-area-inset-bottom))", textAlign: "center", fontSize: 11, color: C.faint, letterSpacing: ".1em", textTransform: "uppercase", fontVariantNumeric: "tabular-nums" }}>
         {t("sosFooter")}
+        {/* Map provider disclosure (Google Maps Platform; self-hosted OSM fallback). */}
+        <div style={{ marginTop: 4, letterSpacing: 0, textTransform: "none", fontSize: 10.5 }}>
+          Maps, traffic &amp; place search by Google ·{" "}
+          <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>Privacy</a>{" "}
+          · <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>Terms</a>
+        </div>
       </div>
       </div>{/* ── end centered max-width column ── */}
 
